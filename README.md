@@ -12,9 +12,7 @@ Pure Blood (`v0.0.26`) parser, format-preserving AST, roundtrip serializer, auto
 ## Install
 
 <!-- blood-libs:install:start -->
-```sh
-blood pkg add github:Blood-Libs/kdl@v0.1.0
-```
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/kdl@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 ## Quick Start
@@ -109,6 +107,27 @@ assert doc.query_get_prop("node[env=\"prod\"]", "env")? == .Some(kdl.KdlValue.st
 - **Single fail-fast error:** `parse` / `parse_v1` / `parse_query` report the first syntax error encountered (with exact byte `Span`, 1-based `line` and `col`, `ErrorKind`, message, and optional help text) rather than attempting multi-error recovery.
 - **No reflection/serde macro deserialization:** map KDL nodes to domain structs via the ergonomic AST accessors (`doc.get`, `doc.get_arg`, `node.arg`, `node.prop`, `node.props_map`) or KQL queries.
 - **KDL v1 non-finite floats:** KDL v1.0.0 has no `#inf`, `#-inf`, or `#nan` keywords; `to_v1_string` serializes non-finite floats as quoted strings (`"#inf"`, `"#-inf"`, `"#nan"`) to keep the output valid KDL v1.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `kdl-org/kdl-rs` 6.7.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`5023381175975484662`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Parse 30 realistic KDL v2.0.0 configuration documents (54 KiB: nested blocks, type annotations, nested comments, slashdashes, raw/multiline strings, hex/oct/bin integers), recursively walk every node/entry/value, and verify exact byte-for-byte format-preserving `to_string()` roundtrip.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.406 ms/call | 10.952 ms/call | **Blood 26.99× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1972 KiB | 2448 KiB | -19% |
+| **Native ELF binary** (stripped release) | 293.4 KiB | 592.5 KiB | -50% |
+| **Release build time** (cold) | 3.3s | 8.4s | 2.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.893 ms/call | 20.030 ms/call | **Blood 22.44× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 163.3 KiB / **67.0 KiB** | 315.7 KiB / 116.5 KiB | -43% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 109.6 KiB / **57.7 KiB** | 199.1 KiB / 84.6 KiB | -32% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (1.52s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Direct byte-level scanning with a 256B LUT and format-preserving AST makes Blood **26.99× faster than `kdl-rs` natively** (`0.406 ms` vs `10.952 ms`) and **22.44× faster in WASM32** — while passing 321/321 official KDL v2.0.0 spec tests + v1.0.0 + KQL, with -50% ELF, -32% `Oz` gzipped WASM, and -19% RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
