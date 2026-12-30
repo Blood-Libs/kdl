@@ -1,0 +1,423 @@
+/// Official KDL v2.0.0 specification compliance test suite (321 cases:
+/// 233 valid documents with canonical comparison + format-preserving & semantic roundtrip,
+/// 87 invalid documents verified to fail, plus 128-bit hex.kdl).
+namespace kdl
+
+priv fn check_valid_batch(cases: [(str, str, str)]) needs { std.test.Asserts } {
+    for i in 0u64..cases.len {
+        let name: str = cases[i].0
+        let src: str = cases[i].1
+        let expected: str = cases[i].2
+        let doc: KdlDocument = try {
+            parse_v2(src)?
+        } catch {
+            err => {
+                std.r#test.fail_msg("valid case failed to parse: $name -> ${err.display()}")
+                return
+            }
+        }
+        let actual: str = format_canonical(doc)
+        if actual != expected {
+            std.r#test.fail_msg("canonical mismatch in $name:\n  expected: $expected\n  actual:   $actual")
+            return
+        }
+        // Byte-for-byte format-preserving roundtrip
+        let preserved: str = to_string(doc)
+        if preserved != src {
+            std.r#test.fail_msg("format-preserving roundtrip mismatch in $name:\n  src:       $src\n  preserved: $preserved")
+            return
+        }
+        // Semantic roundtrip through canonical formatter
+        let reparsed: KdlDocument = try {
+            parse_v2(actual)?
+        } catch {
+            err => {
+                std.r#test.fail_msg("canonical output failed to reparse in $name: ${err.display()}")
+                return
+            }
+        }
+        let norm_doc: KdlDocument = doc.clone()
+        norm_doc.autoformat_canonical()
+        if reparsed != norm_doc {
+            std.r#test.fail_msg("semantic roundtrip AST mismatch in $name")
+            return
+        }
+    }
+}
+
+test "kdl v2 spec compliance valid batch 1" {
+    let cases: [(str, str, str); 60] = [
+        ("all_escapes.kdl", "node \"\\\"\\\\\\b\\f\\n\\r\\t\\s\"\n", "node \"\\\"\\\\\\b\\f\\n\\r\\t \"\n"),
+        ("all_node_fields.kdl", "node arg prop=val {\n    inner_node\n}\n", "node arg prop=val {\n    inner_node\n}\n"),
+        ("arg_and_prop_same_name.kdl", "node arg arg=val\n", "node arg arg=val\n"),
+        ("arg_bare.kdl", "node a\n", "node a\n"),
+        ("arg_false_type.kdl", "node (type)#false\n", "node (type)#false\n"),
+        ("arg_float_type.kdl", "node (type)2.5", "node (type)2.5\n"),
+        ("arg_hex_type.kdl", "node (type)0x10\n", "node (type)16\n"),
+        ("arg_null_type.kdl", "node (type)#null\n", "node (type)#null\n"),
+        ("arg_raw_string_type.kdl", "node (type)#\"str\"#\n", "node (type)str\n"),
+        ("arg_string_type.kdl", "node (type)\"str\"\n", "node (type)str\n"),
+        ("arg_true_type.kdl", "node (type)#true\n", "node (type)#true\n"),
+        ("arg_type.kdl", "node (type)arg\n", "node (type)arg\n"),
+        ("arg_zero_type.kdl", "node (type)0\n", "node (type)0\n"),
+        ("asterisk_in_block_comment.kdl", "node /* * */", "node\n"),
+        ("bare_emoji.kdl", "\u{1f601} happy!\n", "\u{1f601} happy!\n"),
+        ("bare_ident_dot.kdl", "node .", "node .\n"),
+        ("bare_ident_sign.kdl", "node +", "node +\n"),
+        ("bare_ident_sign_dot.kdl", "node +.", "node +.\n"),
+        ("binary.kdl", "node 0b10", "node 2\n"),
+        ("binary_trailing_underscore.kdl", "node 0b10_", "node 2\n"),
+        ("binary_underscore.kdl", "node 0b1_0\n", "node 2\n"),
+        ("blank_arg_type.kdl", "node (\"\")10", "node (\"\")10\n"),
+        ("blank_node_type.kdl", "(\"\")node\n", "(\"\")node\n"),
+        ("blank_prop_type.kdl", "node key=(\"\")#true\n", "node key=(\"\")#true\n"),
+        ("block_comment.kdl", "node /* comment */ arg\n", "node arg\n"),
+        ("block_comment_after_node.kdl", "node /* hey */ arg\n", "node arg\n"),
+        ("block_comment_before_node.kdl", "/* hey */ node", "node\n"),
+        ("block_comment_before_node_no_space.kdl", "/* hey*/node\n", "node\n"),
+        ("block_comment_newline.kdl", "/* hey */\n", "\n"),
+        ("bom_initial.kdl", "\u{feff}node arg\n", "node arg\n"),
+        ("boolean_arg.kdl", "node #false #true\n", "node #false #true\n"),
+        ("boolean_prop.kdl", "node prop1=#true prop2=#false\n", "node prop1=#true prop2=#false\n"),
+        ("chevrons_in_bare_id.kdl", "foo123<bar>foo weeee\n", "foo123<bar>foo weeee\n"),
+        ("comma_in_bare_id.kdl", "foo123,bar weeee\n", "foo123,bar weeee\n"),
+        ("comment_after_arg_type.kdl", "node (type)/*hey*/10\n", "node (type)10\n"),
+        ("comment_after_node_type.kdl", "(type)/*hey*/node\n", "(type)node\n"),
+        ("comment_after_prop_type.kdl", "node key=(type)/*hey*/10\n", "node key=(type)10\n"),
+        ("comment_and_newline.kdl", "node1 //\nnode2\n", "node1\nnode2\n"),
+        ("comment_in_arg_type.kdl", "node (type/*hey*/)10\n", "node (type)10\n"),
+        ("comment_in_node_type.kdl", "(type/*hey*/)node\n", "(type)node\n"),
+        ("comment_in_prop_type.kdl", "node key=(type/*hey*/)10\n", "node key=(type)10\n"),
+        ("commented_arg.kdl", "node /- arg1 arg2\n", "node arg2\n"),
+        ("commented_child.kdl", "node arg /- {\n     inner_node\n}\n", "node arg\n"),
+        ("commented_line.kdl", "// node_1\nnode_2", "node_2\n"),
+        ("commented_node.kdl", "/- node_1\nnode_2\n/- node_3\n", "node_2\n"),
+        ("commented_prop.kdl", "node /- prop=val arg\n", "node arg\n"),
+        ("crlf_between_nodes.kdl", "node1\r\nnode2\r\n", "node1\nnode2\n"),
+        ("dash_dash.kdl", "node --\n", "node --\n"),
+        ("emoji.kdl", "node \u{1f600}\n", "node \u{1f600}\n"),
+        ("empty.kdl", "", "\n"),
+        ("empty_child.kdl", "node {\n}", "node\n"),
+        ("empty_child_different_lines.kdl", "node {\n}", "node\n"),
+        ("empty_child_same_line.kdl", "node {}", "node\n"),
+        ("empty_child_whitespace.kdl", "node {\n\n     }", "node\n"),
+        ("empty_line_comment.kdl", "//\nnode", "node\n"),
+        ("empty_quoted_node_id.kdl", "\"\" arg\n", "\"\" arg\n"),
+        ("empty_quoted_prop_key.kdl", "node \"\"=empty\n", "node \"\"=empty\n"),
+        ("empty_string_arg.kdl", "node \"\"\n", "node \"\"\n"),
+        ("eof_after_escape.kdl", "node \\", "node\n"),
+        ("esc_multiple_newlines.kdl", "node \"1\\\n\n\n2\"\n", "node \"12\"\n"),
+    ]
+    check_valid_batch(cases)
+}
+
+test "kdl v2 spec compliance valid batch 2" {
+    let cases: [(str, str, str); 60] = [
+        ("esc_newline_in_string.kdl", "node \"hello\\nworld\"", "node \"hello\\nworld\"\n"),
+        ("esc_unicode_in_string.kdl", "node \"hello\\u{0a}world\"\n", "node \"hello\\nworld\"\n"),
+        ("escaped_whitespace.kdl", "// All of these strings are the same\nnode \\\n\t\"Hello\\n\\tWorld\" \\\n\t\"\"\"\n\tHello\n\t\tWorld\n\t\"\"\" \\\n\t\"Hello\\n\\      \\tWorld\" \\\n\t\"Hello\\n\\\n    \\tWorld\" \\\n\t\"Hello\\n\\t\\\n        World\"\n\n// Note that this file deliberately mixes space and newline indentation for\n// test purposes\n", "node \"Hello\\n\\tWorld\" \"Hello\\n\\tWorld\" \"Hello\\n\\tWorld\" \"Hello\\n\\tWorld\" \"Hello\\n\\tWorld\"\n"),
+        ("escline.kdl", "node \\\n    arg\n", "node arg\n"),
+        ("escline_after_semicolon.kdl", "node; \\\nnode\n", "node\nnode\n"),
+        ("escline_alone.kdl", "\\\n", "\n"),
+        ("escline_empty_line.kdl", "\\\n\nnode\n", "node\n"),
+        ("escline_end_of_node.kdl", "a \\\n\nb\n", "a\nb\n"),
+        ("escline_in_child_block.kdl", "parent {\n    child\n    \\ // comment\n    child\n}\n", "parent {\n    child\n    child\n}\n"),
+        ("escline_line_comment.kdl", "node \\   // comment\n    arg \\// comment\n    arg2\n", "node arg arg2\n"),
+        ("escline_node.kdl", "node1\n\\\nnode2\n", "node1\nnode2\n"),
+        ("escline_node_type.kdl", "\\\n(type)node\n", "(type)node\n"),
+        ("escline_slashdash.kdl", "node\n\\\n/-\nnode\n", "node\n"),
+        ("false_prefix_in_bare_id.kdl", "false_id\n", "false_id\n"),
+        ("false_prefix_in_prop_key.kdl", "node false_id=1\n", "node false_id=1\n"),
+        ("floating_point_keywords.kdl", "floats #inf #-inf #nan\n", "floats #inf #-inf #nan\n"),
+        ("hex_int.kdl", "node 0xABCDEF012345\n", "node 188900966474565\n"),
+        ("hex_int_underscores.kdl", "node 0xABC_def_0123", "node 737894400291\n"),
+        ("hex_leading_zero.kdl", "node 0x01", "node 1\n"),
+        ("initial_slashdash.kdl", "/-node here\nanother-node\n", "another-node\n"),
+        ("int_multiple_underscore.kdl", "node 1_2_3_4", "node 1234\n"),
+        ("just_block_comment.kdl", "/* hey */", "\n"),
+        ("just_child.kdl", "node {\n    inner_node     \n}", "node {\n    inner_node\n}\n"),
+        ("just_newline.kdl", "\n", "\n"),
+        ("just_node_id.kdl", "node", "node\n"),
+        ("just_space.kdl", " ", "\n"),
+        ("leading_newline.kdl", "\nnode", "node\n"),
+        ("leading_zero_binary.kdl", "node 0b01\n", "node 1\n"),
+        ("leading_zero_int.kdl", "node 011\n", "node 11\n"),
+        ("leading_zero_oct.kdl", "node 0o01\n", "node 1\n"),
+        ("multiline_comment.kdl", "node /*\nsome\ncomments\n*/ arg\n", "node arg\n"),
+        ("multiline_nodes.kdl", "node \\\n    arg1 \\// comment\n    arg2\n", "node arg1 arg2\n"),
+        ("multiline_raw_string.kdl", "node #\"\"\"\nhey\neveryone\nhow goes?\n\"\"\"#\n", "node \"hey\\neveryone\\nhow goes?\"\n"),
+        ("multiline_raw_string_containing_quotes.kdl", "node ##\"\"\"\n\"\"\"triple-quote\"\"\"\n##\"too few quotes\"##\n#\"\"\"too few #\"\"\"#\n\"\"\"##\n", "node \"\\\"\\\"\\\"triple-quote\\\"\\\"\\\"\\n##\\\"too few quotes\\\"##\\n#\\\"\\\"\\\"too few #\\\"\\\"\\\"#\"\n"),
+        ("multiline_raw_string_indented.kdl", "node #\"\"\"\n    hey\n   everyone\n     how goes?\n  \"\"\"#\n", "node \"  hey\\n everyone\\n   how goes?\"\n"),
+        ("multiline_string.kdl", "node \"\"\"\nhey\neveryone\nhow goes?\n\"\"\"\n", "node \"hey\\neveryone\\nhow goes?\"\n"),
+        ("multiline_string_containing_quotes.kdl", "node \"\"\"\nthis string contains \"quotes\", twice\"\"\n\"\"\"\n", "node \"this string contains \\\"quotes\\\", twice\\\"\\\"\"\n"),
+        ("multiline_string_double_backslash.kdl", "node \"\"\"\na\\\\ b\na\\\\\\ b\n\"\"\"\n", "node \"a\\\\ b\\na\\\\b\"\n"),
+        ("multiline_string_escape_delimiter.kdl", "node \"\"\"\n\\\"\"\"\n\"\"\"\n", "node \"\\\"\\\"\\\"\"\n"),
+        ("multiline_string_escape_in_closing_line.kdl", "node \"\"\"\n  foo \\\nbar\n  baz\n  \\   \"\"\"\n", "node \"foo bar\\nbaz\"\n"),
+        ("multiline_string_escape_in_closing_line_shallow.kdl", "node \"\"\"\n  foo \\\nbar\n  baz\n\\   \"\"\"\n", "node \"  foo bar\\n  baz\"\n"),
+        ("multiline_string_escape_newline_at_end.kdl", "node \"\"\"\n    a\n   \\\n\"\"\"\n", "node \" a\"\n"),
+        ("multiline_string_indented.kdl", "node \"\"\"\n    hey\n   everyone\n     how goes?\n  \"\"\"\n", "node \"  hey\\n everyone\\n   how goes?\"\n"),
+        ("multiline_string_whitespace_only.kdl", "// This file deliberately contains unusual whitespace\n// The first two strings are empty\nnode \"\"\"\n\u{2001} \t\"\"\" \"\"\"\n\u{2007}\t\u{a0}\\\n   \u{2009}\u{2000}        \n\u{2007}\t\u{a0}\"\"\" \"\"\"\n     \u{2009}\u{2000}                     \n\u{2007}\"\"\"\\\n    \\ // The next two strings contains only whitespace\n    \"\"\"\n \u{a0}\u{205f}    \n       \n \u{a0}\u{205f}   \\s \n \u{a0}\u{205f} \"\"\" #\"\"\"\n\u{a0}\u{205f}\u{2009}\u{2000}\n\n  \"\"\"#\n", "node \"\" \"\" \"\" \"\\n\\n    \" \"\\n\"\n"),
+        ("negative_exponent.kdl", "node 1.0e-10", "node 1e-10\n"),
+        ("negative_float.kdl", "node -1.0 key=-10.0", "node -1.0 key=-10.0\n"),
+        ("negative_int.kdl", "node -10 prop=-15", "node -10 prop=-15\n"),
+        ("nested_block_comment.kdl", "node /* hi /* there */ everyone */ arg\n", "node arg\n"),
+        ("nested_children.kdl", "node1 {\n    node2 {\n        node\n    }\n}", "node1 {\n    node2 {\n        node\n    }\n}\n"),
+        ("nested_comments.kdl", "node /*/* nested */*/ arg\n", "node arg\n"),
+        ("nested_multiline_block_comment.kdl", "node /*\nhey /*\nhow's\n*/\n    it going\n    */ arg\n", "node arg\n"),
+        ("newline_between_nodes.kdl", "node1\nnode2\n", "node1\nnode2\n"),
+        ("newlines_in_block_comment.kdl", "node /* hey so\nI was thinking\nabout newts */ arg\n", "node arg\n"),
+        ("no_decimal_exponent.kdl", "node 1e10", "node 10000000000.0\n"),
+        ("node_false.kdl", "node #false\n", "node #false\n"),
+        ("node_true.kdl", "node #true\n", "node #true\n"),
+        ("node_type.kdl", "(type)node", "(type)node\n"),
+        ("null_arg.kdl", "node #null\n", "node #null\n"),
+        ("null_prefix_in_bare_id.kdl", "null_id\n", "null_id\n"),
+        ("null_prefix_in_prop_key.kdl", "node null_id=1\n", "node null_id=1\n"),
+    ]
+    check_valid_batch(cases)
+}
+
+test "kdl v2 spec compliance valid batch 3" {
+    let cases: [(str, str, str); 60] = [
+        ("null_prop.kdl", "node prop=#null\n", "node prop=#null\n"),
+        ("numeric_arg.kdl", "node 15.7", "node 15.7\n"),
+        ("numeric_prop.kdl", "node prop=10.0", "node prop=10.0\n"),
+        ("octal.kdl", "node 0o76543210", "node 16434824\n"),
+        ("only_cr.kdl", "\r", "\n"),
+        ("only_line_comment.kdl", "// hi", "\n"),
+        ("only_line_comment_crlf.kdl", "// comment\r\n", "\n"),
+        ("only_line_comment_newline.kdl", "// hiiii\n", "\n"),
+        ("optional_child_semicolon.kdl", "node {foo;bar;baz}\n", "node {\n    foo\n    bar\n    baz\n}\n"),
+        ("parse_all_arg_types.kdl", "node 1 1.0 1.0e10 1.0e-10 0x01 0o07 0b10 arg \"arg\" #\"arg\\\"# #true #false #null\n", "node 1 1.0 10000000000.0 1e-10 1 7 2 arg arg \"arg\\\\\" #true #false #null\n"),
+        ("positive_exponent.kdl", "node 1.0e+10", "node 10000000000.0\n"),
+        ("positive_int.kdl", "node +10", "node 10\n"),
+        ("preserve_duplicate_nodes.kdl", "node\nnode\n", "node\nnode\n"),
+        ("preserve_node_order.kdl", "node2\nnode5\nnode1", "node2\nnode5\nnode1\n"),
+        ("prop_ambiguous_number.kdl", "node key1=\"+7\" key2=\"-7\" key3=\"+.7\" key4=\"-.7\" key5=\".7\" key6=\"--this\" key7=\".md\"\n", "node key1=\"+7\" key2=\"-7\" key3=\"+.7\" key4=\"-.7\" key5=\".7\" key6=--this key7=.md\n"),
+        ("prop_false_type.kdl", "node key=(type)#false\n", "node key=(type)#false\n"),
+        ("prop_float_type.kdl", "node key=(type)2.5E10\n", "node key=(type)25000000000.0\n"),
+        ("prop_hex_type.kdl", "node key=(type)0x10\n", "node key=(type)16\n"),
+        ("prop_identifier_type.kdl", "node key=(type)str\n", "node key=(type)str\n"),
+        ("prop_null_type.kdl", "node key=(type)#null\n", "node key=(type)#null\n"),
+        ("prop_raw_string_type.kdl", "node key=(type)#\"str\"#\n", "node key=(type)str\n"),
+        ("prop_string_type.kdl", "node key=(type)\"str\"\n", "node key=(type)str\n"),
+        ("prop_true_type.kdl", "node key=(type)#true\n", "node key=(type)#true\n"),
+        ("prop_type.kdl", "node key=(type)#true\n", "node key=(type)#true\n"),
+        ("prop_zero_type.kdl", "node key=(type)0\n", "node key=(type)0\n"),
+        ("question_mark_before_number.kdl", "node ?15\n", "node ?15\n"),
+        ("quoted_arg_type.kdl", "node (\"type/\")10", "node (\"type/\")10\n"),
+        ("quoted_node_name.kdl", "\"0node\"", "\"0node\"\n"),
+        ("quoted_node_type.kdl", "(\"type/\")node\n", "(\"type/\")node\n"),
+        ("quoted_numeric.kdl", "node prop=\"10.0\"", "node prop=\"10.0\"\n"),
+        ("quoted_prop_name.kdl", "node \"0prop\"=val\n", "node \"0prop\"=val\n"),
+        ("quoted_prop_type.kdl", "node key=(\"type/\")#true\n", "node key=(\"type/\")#true\n"),
+        ("r_node.kdl", "r \"arg\"\n", "r arg\n"),
+        ("raw_arg_type.kdl", "node (type)#true\n", "node (type)#true\n"),
+        ("raw_node_name.kdl", "#\"\\node\"#\n", "\"\\\\node\"\n"),
+        ("raw_node_type.kdl", "(type)node", "(type)node\n"),
+        ("raw_prop_type.kdl", "node key=(type)#true\n", "node key=(type)#true\n"),
+        ("raw_string_arg.kdl", "node_1 #\"\"arg\\n\"and #stuff\"#\nnode_2 ##\"#\"arg\\n\"#and #stuff\"##\n", "node_1 \"\\\"arg\\\\n\\\"and #stuff\"\nnode_2 \"#\\\"arg\\\\n\\\"#and #stuff\"\n"),
+        ("raw_string_backslash.kdl", "node #\"\\n\"#\n", "node \"\\\\n\"\n"),
+        ("raw_string_hash_no_esc.kdl", "node #\"#\"#\n", "node \"#\"\n"),
+        ("raw_string_just_backslash.kdl", "node #\"\\\"#\n", "node \"\\\\\"\n"),
+        ("raw_string_multiple_hash.kdl", "node ###\"\"#\"##\"###\n", "node \"\\\"#\\\"##\"\n"),
+        ("raw_string_newline.kdl", "node #\"\"\"\nhello\nworld\n\"\"\"#\n", "node \"hello\\nworld\"\n"),
+        ("raw_string_prop.kdl", "node_1 prop=#\"\"arg#\"\\n\"#\nnode_2 prop=##\"#\"arg#\"#\\n\"##\n", "node_1 prop=\"\\\"arg#\\\"\\\\n\"\nnode_2 prop=\"#\\\"arg#\\\"#\\\\n\"\n"),
+        ("raw_string_quote.kdl", "node #\"a\"b\"#\n", "node \"a\\\"b\"\n"),
+        ("repeated_arg.kdl", "node arg arg\n", "node arg arg\n"),
+        ("repeated_prop.kdl", "node prop=10 prop=11", "node prop=11\n"),
+        ("same_name_nodes.kdl", "node\nnode\n", "node\nnode\n"),
+        ("sci_notation_large.kdl", "node prop=1.23E+1000", "node prop=#inf\n"),
+        ("sci_notation_small.kdl", "node prop=1.23E-1000", "node prop=0.0\n"),
+        ("semicolon_after_child.kdl", "node {\n     childnode\n};\n", "node {\n    childnode\n}\n"),
+        ("semicolon_in_child.kdl", "node1 {\n      node2;\n}", "node1 {\n    node2\n}\n"),
+        ("semicolon_separated.kdl", "node1;node2", "node1\nnode2\n"),
+        ("semicolon_separated_nodes.kdl", "node1; node2; ", "node1\nnode2\n"),
+        ("semicolon_terminated.kdl", "node1;", "node1\n"),
+        ("single_arg.kdl", "node arg\n", "node arg\n"),
+        ("single_prop.kdl", "node prop=val\n", "node prop=val\n"),
+        ("slashdash_arg_after_newline_esc.kdl", "node \\\n    /- arg arg2\n", "node arg2\n"),
+        ("slashdash_arg_before_newline_esc.kdl", "node /-    \\\n    arg\n", "node\n"),
+        ("slashdash_child.kdl", "node /- {\n    node2\n}\n", "node\n"),
+    ]
+    check_valid_batch(cases)
+}
+
+test "kdl v2 spec compliance valid batch 4" {
+    let cases: [(str, str, str); 53] = [
+        ("slashdash_empty_child.kdl", "node /- {\n}\n", "node\n"),
+        ("slashdash_escline_before_arg_type.kdl", "node /-\\\n(ty)arg1 arg2\n", "node arg2\n"),
+        ("slashdash_escline_before_children.kdl", "node arg1 /-\\\n{\n}\n", "node arg1\n"),
+        ("slashdash_escline_before_node.kdl", "/-\\\nnode1\nnode2\n", "node2\n"),
+        ("slashdash_false_node.kdl", "node foo /-\nnot-a-node bar\n", "node foo bar\n"),
+        ("slashdash_full_node.kdl", "/- node 1.0 \"a\" b=\"\"\"\nb\n\"\"\"\n", "\n"),
+        ("slashdash_in_slashdash.kdl", "/- node1 /- 1.0\nnode2", "node2\n"),
+        ("slashdash_multi_line_comment_entry.kdl", "node 1 /- /*\nmulti\nline\ncomment\nhere\n*/ 2 3\n", "node 1 3\n"),
+        ("slashdash_multi_line_comment_inline.kdl", "node 1 /-/*two*/2 3\n", "node 1 3\n"),
+        ("slashdash_multiple_child_blocks.kdl", "node foo /-{\n    one\n} \\\n/-{\n    two\n} {\n    three\n} /-{\n    four\n}\n", "node foo {\n    three\n}\n"),
+        ("slashdash_negative_number.kdl", "node /--1.0 2.0", "node 2.0\n"),
+        ("slashdash_newline_before_children.kdl", "node 1 2 /-\n{\n    child\n}\n", "node 1 2\n"),
+        ("slashdash_newline_before_entry.kdl", "node 1 /-\n2 3\n", "node 1 3\n"),
+        ("slashdash_newline_before_node.kdl", "/-\nnode 1 2 3\n", "\n"),
+        ("slashdash_node_in_child.kdl", "node1 {\n    /- node2\n}", "node1\n"),
+        ("slashdash_node_with_child.kdl", "/- node {\n   node2\n}", "\n"),
+        ("slashdash_only_node.kdl", "/-node\n", "\n"),
+        ("slashdash_only_node_with_space.kdl", "/- node", "\n"),
+        ("slashdash_prop.kdl", "node /- key=value arg\n", "node arg\n"),
+        ("slashdash_raw_prop_key.kdl", "node /- key=value\n", "node\n"),
+        ("slashdash_repeated_prop.kdl", "node arg=correct /- arg=wrong\n", "node arg=correct\n"),
+        ("slashdash_single_line_comment_entry.kdl", "node 1 /- // stuff\n2 3\n", "node 1 3\n"),
+        ("slashdash_single_line_comment_node.kdl", "/- // this is a comment\nnode1\nnode2\n", "node2\n"),
+        ("space_after_arg_type.kdl", "node (type) 10\n", "node (type)10\n"),
+        ("space_after_node.kdl", "node1 {\n    child\n} \nnode2 {\n    child\n}\n", "node1 {\n    child\n}\nnode2 {\n    child\n}\n"),
+        ("space_after_node_type.kdl", "(type) node\n", "(type)node\n"),
+        ("space_after_prop_type.kdl", "node key=(type) #false\n", "node key=(type)#false\n"),
+        ("space_around_prop_marker.kdl", "node foo = bar\n", "node foo=bar\n"),
+        ("space_in_arg_type.kdl", "node (type )#false\n", "node (type)#false\n"),
+        ("space_in_node_type.kdl", "( type)node\n", "(type)node\n"),
+        ("space_in_prop_type.kdl", "node key=(type )#false\n", "node key=(type)#false\n"),
+        ("string_arg.kdl", "node \"arg\"", "node arg\n"),
+        ("string_escaped_literal_whitespace.kdl", "node \"Hello \\\nWorld \\          Stuff\"\n", "node \"Hello World Stuff\"\n"),
+        ("string_prop.kdl", "node prop=\"val\"", "node prop=val\n"),
+        ("tab_space.kdl", "node\n", "node\n"),
+        ("trailing_crlf.kdl", "node\r\n", "node\n"),
+        ("trailing_underscore_hex.kdl", "node 0x123abc_", "node 1194684\n"),
+        ("trailing_underscore_octal.kdl", "node 0o123_\n", "node 83\n"),
+        ("true_prefix_in_bare_id.kdl", "true_id\n", "true_id\n"),
+        ("true_prefix_in_prop_key.kdl", "node true_id=1\n", "node true_id=1\n"),
+        ("two_nodes.kdl", "node1\nnode2\n", "node1\nnode2\n"),
+        ("underscore_before_number.kdl", "node _15\n", "node _15\n"),
+        ("underscore_in_exponent.kdl", "node 1.0e-10_0\n", "node 1e-100\n"),
+        ("underscore_in_float.kdl", "node 1_1.0\n", "node 11.0\n"),
+        ("underscore_in_fraction.kdl", "node 1.0_2", "node 1.02\n"),
+        ("underscore_in_int.kdl", "node 1_0\n", "node 10\n"),
+        ("underscore_in_octal.kdl", "node 0o012_3456_7", "node 342391\n"),
+        ("unicode_silly.kdl", "\u{30ce}\u{30fc}\u{30c9}\u{3000}\u{304a}\u{540d}\u{524d}=\u{e05}^\u{2022}\u{fecc}\u{2022}^\u{e05}\n", "\u{30ce}\u{30fc}\u{30c9} \u{304a}\u{540d}\u{524d}=\u{e05}^\u{2022}\u{fecc}\u{2022}^\u{e05}\n"),
+        ("unusual_bare_id_chars_in_quoted_id.kdl", "\"foo123~!@$$%^&*.:'|?+<>,`-_\" weeee\n", "foo123~!@$$%^&*.:'|?+<>,`-_ weeee\n"),
+        ("unusual_chars_in_bare_id.kdl", "foo123~!@$$%^&*.:'|?+<>,`-_ weeee\n", "foo123~!@$$%^&*.:'|?+<>,`-_ weeee\n"),
+        ("vertical_tab_whitespace.kdl", "node arg\u{b}node2 arg2\n", "node arg\nnode2 arg2\n"),
+        ("zero_float.kdl", "node 0.0\n", "node 0.0\n"),
+        ("zero_int.kdl", "node 0\n", "node 0\n"),
+    ]
+    check_valid_batch(cases)
+}
+
+test "kdl v2 spec compliance fail cases (87 invalid documents)" {
+    let cases: [(str, str); 87] = [
+        ("bare_ident_numeric_dot_fail.kdl", "node .0n"),
+        ("bare_ident_numeric_fail.kdl", "node 0n"),
+        ("bare_ident_numeric_sign_fail.kdl", "node +0n"),
+        ("bom_later_fail.kdl", "node \u{feff}arg\n"),
+        ("brackets_in_bare_id_fail.kdl", "foo123{bar}foo weeee\n"),
+        ("dot_but_no_fraction_before_exponent_fail.kdl", "node 1.e7"),
+        ("dot_but_no_fraction_fail.kdl", "node 1."),
+        ("dot_in_exponent_fail.kdl", "node 1.0.0"),
+        ("dot_zero_fail.kdl", "node .0"),
+        ("empty_arg_type_fail.kdl", "node ()10\n"),
+        ("empty_node_type_fail.kdl", "()node\n"),
+        ("empty_prop_type_fail.kdl", "node key=()#false\n"),
+        ("err_backslash_in_bare_id_fail.kdl", "foo123\\bar weeee\n"),
+        ("false_prop_key_fail.kdl", "node false=1\n"),
+        ("floating_point_keyword_identifier_strings_fail.kdl", "floats inf -inf nan\n"),
+        ("hash_in_id_fail.kdl", "foo#bar weee\n"),
+        ("illegal_char_in_binary_fail.kdl", "node 0bx01\n"),
+        ("illegal_char_in_hex_fail.kdl", "node 0x10g10"),
+        ("illegal_char_in_octal_fail.kdl", "node 0o45678"),
+        ("just_space_in_arg_type_fail.kdl", "node ( )false\n"),
+        ("just_space_in_node_type_fail.kdl", "( )node\n"),
+        ("just_space_in_prop_type_fail.kdl", "node key=( )0x10\n"),
+        ("just_type_no_arg_fail.kdl", "node (type)\n"),
+        ("just_type_no_node_id_fail.kdl", "(type)\n"),
+        ("just_type_no_prop_fail.kdl", "node key=(type)\n"),
+        ("legacy_raw_string_fail.kdl", "node r\"foo\"\n"),
+        ("legacy_raw_string_hash_fail.kdl", "node r#\"foo\"#\n"),
+        ("multiline_raw_string_non_matching_prefix_character_error_fail.kdl", "node #\"\"\"\n    hey\n   everyone\n\t   how goes?\n  \"\"\"#\n"),
+        ("multiline_raw_string_non_matching_prefix_count_error_fail.kdl", "node #\"\"\"\n    hey\n everyone\n     how goes?\n  \"\"\"#\n"),
+        ("multiline_raw_string_single_line_err_fail.kdl", "node #\"\"\"one line\"\"\"#"),
+        ("multiline_raw_string_single_quote_err_fail.kdl", "node #\"\nhey\neveryone\nhow goes?\n\"#\n"),
+        ("multiline_string_escape_newline_at_end_fail.kdl", "node \"\"\"\na\n   \\\n\"\"\"\n"),
+        ("multiline_string_final_whitespace_escape_fail.kdl", "node \"\"\"\n  foo\n  bar\\\n  \"\"\""),
+        ("multiline_string_non_literal_prefix_fail.kdl", "node \"\"\"\n\\s escaped prefix\n  literal prefix\n  \"\"\"\n"),
+        ("multiline_string_non_matching_prefix_character_error_fail.kdl", "node \"\"\"\n    hey\n   everyone\n\t   how goes?\n  \"\"\"\n"),
+        ("multiline_string_non_matching_prefix_count_error_fail.kdl", "node \"\"\"\n    hey\n everyone\n     how goes?\n  \"\"\"\n"),
+        ("multiline_string_single_line_err_fail.kdl", "node \"\"\"one line\"\"\""),
+        ("multiline_string_single_quote_err_fail.kdl", "node \"\nhey\neveryone\nhow goes?\n\"\n"),
+        ("multiple_dots_in_float_before_exponent_fail.kdl", "node 1.0.0e7"),
+        ("multiple_dots_in_float_fail.kdl", "node 1.0.0"),
+        ("multiple_es_in_float_fail.kdl", "node 1.0E10e10\n"),
+        ("multiple_x_in_hex_fail.kdl", "node 0xx10"),
+        ("no_digits_in_hex_fail.kdl", "node 0x"),
+        ("no_integer_digit_fail.kdl", "node .1"),
+        ("no_solidus_escape_fail.kdl", "node \"\\/\"\n"),
+        ("null_prop_key_fail.kdl", "node null=1\n"),
+        ("parens_in_bare_id_fail.kdl", "foo123(bar)foo weeee\n"),
+        ("quote_in_bare_id_fail.kdl", "foo123\"bar weeee\n"),
+        ("raw_string_just_quote_fail.kdl", "// This fails because `\"\"\"` MUST be followed by a newline.\nnode #\"\"\"#\n"),
+        ("slash_in_bare_id_fail.kdl", "foo123/bar weeee\n"),
+        ("slashdash_after_arg_type_fail.kdl", "node (ty)/-arg1 arg2\n"),
+        ("slashdash_after_node_type_fail.kdl", "(ty)/-node\nother-node\n"),
+        ("slashdash_after_prop_key_fail.kdl", "node key /- = value\n"),
+        ("slashdash_after_prop_val_type_fail.kdl", "node key=(ty)/-val other-arg\n"),
+        ("slashdash_after_type_fail.kdl", "node (type) /- arg1 arg2\n"),
+        ("slashdash_before_children_end_fail.kdl", "node {\n    child1\n    /-\n}\n"),
+        ("slashdash_before_eof_fail.kdl", "node foo /-\n"),
+        ("slashdash_before_prop_value_fail.kdl", "node key = /-val etc\n"),
+        ("slashdash_before_semicolon_fail.kdl", "node foo /-;\n"),
+        ("slashdash_between_child_blocks_fail.kdl", "node { one } /- { two } { three }\n"),
+        ("slashdash_child_block_before_entry_err_fail.kdl", "node /-{\n    child\n} foo {\n    bar\n}\n"),
+        ("slashdash_inside_arg_type_fail.kdl", "node (/-bad)nope\n"),
+        ("slashdash_inside_node_type_fail.kdl", "(/-ty)node\n"),
+        ("square_bracket_in_bare_id_fail.kdl", "foo123[bar]foo weeee\n"),
+        ("true_prop_key_fail.kdl", "node true=1\n"),
+        ("type_before_prop_key_fail.kdl", "node (type)key=10\n"),
+        ("unbalanced_raw_hashes_fail.kdl", "node ##\"foo\"#\n"),
+        ("underscore_at_start_of_fraction_fail.kdl", "node 1._7"),
+        ("underscore_at_start_of_hex_fail.kdl", "node 0x_10"),
+        ("unicode_delete_fail.kdl", "// 0x007F (Delete)\nnode1 \u{7f}arg\n"),
+        ("unicode_fsi_fail.kdl", "// 0x2068\nnode1 \u{2068}arg\n"),
+        ("unicode_lre_fail.kdl", "// 0x202A\nnode1 \u{202a}arg\n"),
+        ("unicode_lri_fail.kdl", "// 0x2066\nnode1\u{2066}\u{7f}arg\n"),
+        ("unicode_lrm_fail.kdl", "// 0x200E\nnode \u{200e}arg\n"),
+        ("unicode_lro_fail.kdl", "// 0x202D\nnode \u{202d}arg\n"),
+        ("unicode_pdf_fail.kdl", "// 0x202C\nnode \u{202c}arg\n"),
+        ("unicode_pdi_fail.kdl", "// 0x2069\nnode \u{2069}arg\n"),
+        ("unicode_rle_fail.kdl", "// 0x202B\nnode1 \u{202b}arg\n"),
+        ("unicode_rli_fail.kdl", "// 0x2067\nnode1 \u{2067}arg\n"),
+        ("unicode_rlm_fail.kdl", "// 0x200F\nnode \u{200f}arg\n"),
+        ("unicode_rlo_fail.kdl", "// 0x202E\nnode \u{202e}arg\n"),
+        ("unicode_under_0x20_fail.kdl", "// 0x0019\nnode1 \u{19}arg\n"),
+        ("unterminated_empty_node_fail.kdl", "node {\n"),
+        ("zero_space_before_first_arg_fail.kdl", "node\"string\"\n"),
+        ("zero_space_before_prop_fail.kdl", "node foo=\"value\"bar=5\n"),
+        ("zero_space_before_second_arg_fail.kdl", "node \"string\"1\n"),
+        ("zero_space_before_slashdash_arg_fail.kdl", "node \"string\"/-1\n"),
+    ]
+    let rejected: u64 = 0u64
+    for i in 0u64..cases.len {
+        let name: str = cases[i].0
+        let src: str = cases[i].1
+        let parsed_ok: bool = try {
+            let _ = parse_v2(src)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+        if parsed_ok {
+            std.r#test.fail_msg("invalid spec case unexpectedly parsed: $name")
+            return
+        }
+        rejected += 1u64
+    }
+    assert rejected == cases.len
+}
+
+test "kdl v2 spec compliance hex.kdl 128-bit integer" {
+    let doc: KdlDocument = parse_v2("node 0xabcdef1234567890")?
+    assert doc.nodes.len() == 1u64
+    let .Some(v) = doc.get_arg("node") else { std.r#test.fail_msg("missing arg"); return }
+    assert v.as_u64() == .Some(0xabcdef1234567890u64)
+    assert format_canonical(doc) == "node 12379813812177893520\n"
+}

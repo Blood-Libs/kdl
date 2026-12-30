@@ -1,0 +1,155 @@
+/// KQL (KDL Query Language) parser and evaluator test suite, covering selectors,
+/// combinators (`>`, `>>`, `+`, `++`, `,`), matchers (`top()`, `scope()`, `(type)`,
+/// `()`, `[]`, `[prop]`, `[val(i)]`, `[arg(i)]`, `[type()]`), operators, and syntax errors.
+namespace kdl
+
+test "query basic document lookup, scope(), and top()" {
+    let doc: KdlDocument = parse_v2("foo\nbar #true\nbaz #false\n")?
+    assert doc.query_all("bar")?.len() == 1u64
+    assert doc.query("bar")?.is_some()
+    assert doc.query_all("scope()")?.is_empty()
+    assert doc.query("scope()")?.is_none()
+    assert doc.query_all("top() > []")?.len() == 3u64
+    assert doc.query_all("scope() > []")?.len() == 3u64
+    assert doc.query_get_arg("bar", 0u64)? == .Some(.Bool { v: true })
+
+    let compiled: KdlQuery = parse_query("[]")?
+    assert doc.query_all_compiled(compiled).len() == 3u64
+}
+
+test "query node-scoped evaluation with scope()" {
+    let doc: KdlDocument = parse_v2("foo\nbar 1 2 3 {\n    a #false {\n        b #true\n    }\n}\nbaz\n")?
+    let .Some(bar) = doc.query("bar")? else {
+        std.r#test.fail_msg("expected bar")
+        return
+    }
+    assert bar.query_all("b")?.len() == 1u64
+    assert bar.query("scope()")? == .Some(bar.clone())
+    assert bar.query_all("scope() > a")?.len() == 1u64
+    assert bar.query_all("scope() > b")?.is_empty()
+    assert bar.query_all("scope() >> b")?.len() == 1u64
+    assert bar.query_all("[]")?.len() == 2u64
+}
+
+test "query combinators: child, descendant, neighbor, sibling, comma, combined" {
+    let doc: KdlDocument = parse_v2(
+        "foo {\n    bar {\n        baz {\n            foo {\n                bar {\n                    bar\n                }\n            }\n            bar\n            baz\n            quux\n            other\n        }\n    }\n}\nbar\nbaz\n"
+    )?
+    // Child vs descendant
+    let direct_bar: Vec<KdlNode> = doc.query_all("foo > bar")?
+    assert direct_bar.len() == 2u64
+    let desc_bar: Vec<KdlNode> = doc.query_all("foo >> bar")?
+    assert desc_bar.len() == 4u64
+
+    // Neighbor (+) and sibling (++)
+    let neigh: Vec<KdlNode> = doc.query_all("scope() > foo + bar")?
+    assert neigh.len() == 1u64
+    assert neigh[0u64].name_str() == "bar"
+
+    let sib: Vec<KdlNode> = doc.query_all("scope() > foo ++ baz")?
+    assert sib.len() == 1u64
+    assert sib[0u64].name_str() == "baz"
+
+    // Combined chain across all 4 combinators
+    let combined: Vec<KdlNode> = doc.query_all("foo >> baz > foo + bar ++ other")?
+    assert combined.len() == 1u64
+    assert combined[0u64].name_str() == "other"
+
+    // Multiple comma-separated selectors
+    let multi: Vec<KdlNode> = doc.query_all("scope() > foo, scope() > baz")?
+    assert multi.len() == 2u64
+    assert multi[0u64].name_str() == "foo"
+    assert multi[1u64].name_str() == "baz"
+}
+
+test "query property, arg, val, and type annotation matchers" {
+    let doc: KdlDocument = parse_v2(
+        "(cfg)service \"auth\" 15 env=prod host=\"api.example.com\"\n(cfg)service \"billing\" 5 env=staging host=\"pay.example.com\"\nworker \"jobs\" 30 env=prod\n"
+    )?
+    // Property presence & equality
+    assert doc.query_all("[env]")?.len() == 3u64
+    assert doc.query_all("[env = \"prod\"]")?.len() == 2u64
+    assert doc.query_all("[prop(env) = \"staging\"]")?.len() == 1u64
+    assert doc.query_get_prop("service[env=\"prod\"]", "host")? == .Some(.String { v: "api.example.com" })
+
+    // Positional args via val() and arg() with numeric comparison operators
+    let gt10: Vec<KdlNode> = doc.query_all("[val(1) > 10]")?
+    assert gt10.len() == 2u64
+    assert gt10[0u64].arg(0u64) == .Some(.String { v: "auth" })
+    assert gt10[1u64].arg(0u64) == .Some(.String { v: "jobs" })
+
+    assert doc.query_all("[arg(1) >= 15]")?.len() == 2u64
+    assert doc.query_all("[val(1) <= 15]")?.len() == 2u64
+    assert doc.query_all("[arg() = \"billing\"]")?.len() == 1u64
+    assert doc.query_all("[val() != \"billing\"]")?.len() == 2u64
+
+    // String operators ^= $= *=
+    assert doc.query_all("[host ^= \"api.\"]")?.len() == 1u64
+    assert doc.query_all("[host $= \".example.com\"]")?.len() == 2u64
+    assert doc.query_all("[host *= \"pay\"]")?.len() == 1u64
+
+    // Type annotation matchers: (cfg), (), [type()="cfg"]
+    assert doc.query_all("(cfg)")?.len() == 2u64
+    assert doc.query_all("()")?.len() == 2u64
+    assert doc.query_all("[type() = \"cfg\"]")?.len() == 2u64
+    assert doc.query_all("(cfg)service[val(1) > 10]")?.len() == 1u64
+}
+
+test "query syntax error rejection" {
+    let bad_queries: [str; 22] = [
+        "",
+        " scope(",
+        "(",
+        ")",
+        "[",
+        "]",
+        "a b",
+        "a\nb",
+        ",",
+        "[] > scope()",
+        "foo >> top()",
+        "()(type)",
+        "(type)()",
+        "name(type)",
+        "[]name",
+        "[]()",
+        "[type(blah)]",
+        "[scope()]",
+        "[other()]",
+        "[arg()=identifier]",
+        "[arg()*=1]",
+        "[arg()^=#true]",
+    ]
+    let rejected: u64 = 0u64
+    for i in 0u64..bad_queries.len {
+        let ok: bool = try {
+            let _ = parse_query(bad_queries[i])?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+        if ok {
+            std.r#test.fail_msg("invalid query unexpectedly parsed: ${bad_queries[i]}")
+            return
+        }
+        rejected += 1u64
+    }
+    assert rejected == bad_queries.len
+}
+
+test "query backtracking on descendant and sibling chains" {
+    let doc: KdlDocument = parse_v2(
+        "root {\n    b {\n        a {\n            b {\n                c 1\n            }\n        }\n    }\n}\n"
+    )?
+    let hits: Vec<KdlNode> = doc.query_all("a >> b > c")?
+    assert hits.len() == 1u64
+    assert hits[0u64].arg(0u64) == .Some(KdlValue.int(1i64))
+
+    let sib_doc: KdlDocument = parse_v2("x\na\nb 1\nb 2\nc\n")?
+    let sib_hits: Vec<KdlNode> = sib_doc.query_all("a ++ b + c")?
+    assert sib_hits.len() == 1u64
+    assert sib_hits[0u64].name_str() == "c"
+}

@@ -1,0 +1,781 @@
+/// Document model (AST), formatting trivia, builders, and ergonomic accessors for KDL.
+namespace kdl
+
+/// KDL specification version.
+@derive(Copy, Eq, std.Show)
+pub enum KdlVersion {
+    V1,
+    V2,
+}
+
+/// A KDL identifier (node name, property key, or type annotation name).
+///
+/// Semantic equality (`std.Eq`) compares `value` only, ignoring `repr` and `span`.
+/// Use `KdlIdentifier.eq_exact` to compare `repr` as well.
+pub struct KdlIdentifier {
+    pub value: str,
+    pub repr: Option<str>,
+    pub span: Span,
+}
+
+impl std.Eq for KdlIdentifier {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        a.value == b.value
+    }
+}
+
+impl std.Show for KdlIdentifier {
+    fn show(x: Self, mut s: str) {
+        s.push(x.value)
+    }
+}
+
+pub fn KdlIdentifier.new(value: str) -> KdlIdentifier {
+    KdlIdentifier { value: value.clone(), repr: .None, span: Span.empty(0u64) }
+}
+
+pub fn KdlIdentifier.with_repr(move value: str, move repr: str, span: Span) -> KdlIdentifier {
+    KdlIdentifier { value, repr: .Some(repr), span }
+}
+
+@inline
+pub fn KdlIdentifier.as_str(id: KdlIdentifier) -> view str {
+    id.value
+}
+
+pub fn KdlIdentifier.set_value(mut id: KdlIdentifier, value: str) {
+    id.value = value.clone()
+    id.repr = .None
+}
+
+pub fn KdlIdentifier.set_repr(mut id: KdlIdentifier, repr: str) {
+    id.repr = .Some(repr.clone())
+}
+
+pub fn KdlIdentifier.clear_format(mut id: KdlIdentifier) {
+    id.repr = .None
+}
+
+pub fn KdlIdentifier.eq_exact(a: KdlIdentifier, b: KdlIdentifier) -> bool {
+    a.value == b.value && a.repr == b.repr
+}
+
+/// A KDL scalar value: string, 128-bit signed integer, IEEE-754 float (including `#inf`,
+/// `#-inf`, `#nan`), boolean, or null.
+pub enum KdlValue {
+    String { v: str },
+    Integer { v: Int128 },
+    Float { v: f64 },
+    Bool { v: bool },
+    Null,
+}
+
+priv fn float_eq_semantic(a: f64, b: f64) -> bool {
+    let a_nan: bool = std.f64.is_nan(a)
+    let b_nan: bool = std.f64.is_nan(b)
+    if a_nan && b_nan { return true }
+    if a_nan || b_nan { return false }
+    a == b
+}
+
+priv fn float_cmp_total(a: f64, b: f64) -> Ordering {
+    let a_nan: bool = std.f64.is_nan(a)
+    let b_nan: bool = std.f64.is_nan(b)
+    if a_nan && b_nan { return .Equal }
+    if a_nan { return .Greater }
+    if b_nan { return .Less }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn value_rank(v: KdlValue) -> u8 {
+    match v {
+        .Null => 0u8,
+        .Bool { .. } => 1u8,
+        .Integer { .. } => 2u8,
+        .Float { .. } => 3u8,
+        .String { .. } => 4u8,
+    }
+}
+
+impl std.Eq for KdlValue {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.String { v: x }, .String { v: y }) => x == y,
+            (.Integer { v: x }, .Integer { v: y }) => x == y,
+            (.Float { v: x }, .Float { v: y }) => float_eq_semantic(x, y),
+            (.Bool { v: x }, .Bool { v: y }) => x == y,
+            (.Null, .Null) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std.Ord for KdlValue {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let ra: u8 = value_rank(a)
+        let rb: u8 = value_rank(b)
+        if ra != rb {
+            return if ra < rb { .Less } else { .Greater }
+        }
+        match (a, b) {
+            (.Null, .Null) => .Equal,
+            (.Bool { v: x }, .Bool { v: y }) => {
+                if x == y { .Equal } else if !x { .Less } else { .Greater }
+            },
+            (.Integer { v: x }, .Integer { v: y }) => std.Ord.cmp(x, y),
+            (.Float { v: x }, .Float { v: y }) => float_cmp_total(x, y),
+            (.String { v: x }, .String { v: y }) => std.Ord.cmp(x, y),
+            _ => .Equal,
+        }
+    }
+
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Show for KdlValue {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .String { v } => {
+                s.push(v)
+            },
+            .Integer { v } => {
+                s.push(v.to_str())
+            },
+            .Float { v } => {
+                if std.f64.is_nan(v) {
+                    s.push("#nan")
+                } else if std.f64.is_infinite(v) {
+                    if v < 0.0 { s.push("#-inf") } else { s.push("#inf") }
+                } else {
+                    std.text.push_f64_shortest(mut s, v)
+                }
+            },
+            .Bool { v } => {
+                s.push(if v { "#true" } else { "#false" })
+            },
+            .Null => {
+                s.push("#null")
+            },
+        }
+    }
+}
+
+@inline
+pub fn KdlValue.string(s: str) -> KdlValue { .String { v: s.clone() } }
+
+@inline
+pub fn KdlValue.from_owned_str(move s: str) -> KdlValue { .String { v: s } }
+
+@inline
+pub fn KdlValue.int(n: i64) -> KdlValue { .Integer { v: Int128.from_i64(n) } }
+
+@inline
+pub fn KdlValue.uint(n: u64) -> KdlValue { .Integer { v: Int128.from_u64(n) } }
+
+@inline
+pub fn KdlValue.int128(n: Int128) -> KdlValue { .Integer { v: n } }
+
+@inline
+pub fn KdlValue.float(f: f64) -> KdlValue { .Float { v: f } }
+
+@inline
+pub fn KdlValue.bool(b: bool) -> KdlValue { .Bool { v: b } }
+
+@inline
+pub fn KdlValue.null() -> KdlValue { .Null }
+
+@inline
+pub fn KdlValue.inf() -> KdlValue { .Float { v: std.f64.INFINITY } }
+
+@inline
+pub fn KdlValue.neg_inf() -> KdlValue { .Float { v: std.f64.NEG_INFINITY } }
+
+@inline
+pub fn KdlValue.nan() -> KdlValue { .Float { v: std.f64.NAN } }
+
+@inline
+pub fn KdlValue.is_string(v: KdlValue) -> bool { v is .String { .. } }
+
+@inline
+pub fn KdlValue.is_integer(v: KdlValue) -> bool { v is .Integer { .. } }
+
+@inline
+pub fn KdlValue.is_float(v: KdlValue) -> bool { v is .Float { .. } }
+
+@inline
+pub fn KdlValue.is_bool(v: KdlValue) -> bool { v is .Bool { .. } }
+
+@inline
+pub fn KdlValue.is_null(v: KdlValue) -> bool { v is .Null }
+
+pub fn KdlValue.as_str(v: KdlValue) -> Option<view str> {
+    if v is .String { v: s } { .Some(s) } else { .None }
+}
+
+pub fn KdlValue.as_string(v: KdlValue) -> Option<str> {
+    if v is .String { v: s } { .Some(s.clone()) } else { .None }
+}
+
+pub fn KdlValue.as_int128(v: KdlValue) -> Option<Int128> {
+    if v is .Integer { v: n } { .Some(n) } else { .None }
+}
+
+pub fn KdlValue.as_i64(v: KdlValue) -> Option<i64> {
+    if v is .Integer { v: n } { n.to_i64() } else { .None }
+}
+
+pub fn KdlValue.as_u64(v: KdlValue) -> Option<u64> {
+    if v is .Integer { v: n } { n.to_u64() } else { .None }
+}
+
+pub fn KdlValue.as_f64(v: KdlValue) -> Option<f64> {
+    if v is .Float { v: f } { .Some(f) } else { .None }
+}
+
+pub fn KdlValue.as_bool(v: KdlValue) -> Option<bool> {
+    if v is .Bool { v: b } { .Some(b) } else { .None }
+}
+
+/// Optional leading/trailing trivia preserved on a `KdlDocument`.
+@derive(Eq, std.Show)
+pub struct DocFormat {
+    pub leading: str = "",
+    pub trailing: str = "",
+}
+
+/// Optional trivia preserved on a `KdlNode`.
+@derive(Eq, std.Show)
+pub struct NodeFormat {
+    pub leading: str = "",
+    pub before_ty_name: str = "",
+    pub after_ty_name: str = "",
+    pub after_ty: str = "",
+    pub before_children: str = "",
+    pub before_terminator: str = "",
+    pub terminator: str = "",
+    pub trailing: str = "",
+}
+
+/// Optional trivia preserved on a `KdlEntry`.
+@derive(Eq, std.Show)
+pub struct EntryFormat {
+    pub value_repr: str = "",
+    pub after_ty: str = "",
+    pub before_ty_name: str = "",
+    pub after_ty_name: str = "",
+    pub leading: str = "",
+    pub after_key: str = "",
+    pub after_eq: str = "",
+    pub trailing: str = "",
+}
+
+/// A node entry: either a positional argument (`name == .None`) or a property (`name == .Some(k)`).
+pub struct KdlEntry {
+    pub ty: Option<KdlIdentifier>,
+    pub name: Option<KdlIdentifier>,
+    pub value: KdlValue,
+    pub format: Option<EntryFormat>,
+    pub span: Span,
+}
+
+impl std.Eq for KdlEntry {
+    fn eq(a: Self, b: Self) -> bool {
+        a.ty == b.ty && a.name == b.name && a.value == b.value
+    }
+}
+
+pub fn KdlEntry.arg(move value: KdlValue) -> KdlEntry {
+    KdlEntry { ty: .None, name: .None, value, format: .None, span: Span.empty(0u64) }
+}
+
+pub fn KdlEntry.prop(key: str, move value: KdlValue) -> KdlEntry {
+    KdlEntry {
+        ty: .None,
+        name: .Some(KdlIdentifier.new(key)),
+        value,
+        format: .None,
+        span: Span.empty(0u64),
+    }
+}
+
+pub fn KdlEntry.typed_arg(ty: str, move value: KdlValue) -> KdlEntry {
+    KdlEntry {
+        ty: .Some(KdlIdentifier.new(ty)),
+        name: .None,
+        value,
+        format: .None,
+        span: Span.empty(0u64),
+    }
+}
+
+pub fn KdlEntry.typed_prop(key: str, ty: str, move value: KdlValue) -> KdlEntry {
+    KdlEntry {
+        ty: .Some(KdlIdentifier.new(ty)),
+        name: .Some(KdlIdentifier.new(key)),
+        value,
+        format: .None,
+        span: Span.empty(0u64),
+    }
+}
+
+@inline
+pub fn KdlEntry.is_prop(e: KdlEntry) -> bool { e.name.is_some() }
+
+@inline
+pub fn KdlEntry.is_arg(e: KdlEntry) -> bool { e.name.is_none() }
+
+pub fn KdlEntry.key(e: KdlEntry) -> Option<view str> {
+    if e.name is .Some(id) { .Some(id.value) } else { .None }
+}
+
+pub fn KdlEntry.ty_name(e: KdlEntry) -> Option<view str> {
+    if e.ty is .Some(id) { .Some(id.value) } else { .None }
+}
+
+pub fn KdlEntry.clear_format(mut e: KdlEntry) {
+    e.format = .None
+    let prev_ty: Option<KdlIdentifier> = std.mem.replace(mut e.ty, .None)
+    if move prev_ty is .Some(t) {
+        t.clear_format()
+        e.ty = .Some(move t)
+    }
+    let prev_name: Option<KdlIdentifier> = std.mem.replace(mut e.name, .None)
+    if move prev_name is .Some(n) {
+        n.clear_format()
+        e.name = .Some(move n)
+    }
+}
+
+pub fn KdlEntry.eq_exact(a: KdlEntry, b: KdlEntry) -> bool {
+    let ty_ok: bool = match (a.ty, b.ty) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => KdlIdentifier.eq_exact(x, y),
+        _ => false,
+    }
+    let name_ok: bool = match (a.name, b.name) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => KdlIdentifier.eq_exact(x, y),
+        _ => false,
+    }
+    ty_ok && name_ok && a.value == b.value && a.format == b.format
+}
+
+/// A KDL document (also used for a node's children block).
+pub struct KdlDocument {
+    pub nodes: Vec<KdlNode>,
+    pub format: Option<DocFormat>,
+    pub span: Span,
+}
+
+/// A KDL node with optional type annotation, name, entries (args & props), and optional children.
+pub struct KdlNode {
+    pub ty: Option<KdlIdentifier>,
+    pub name: KdlIdentifier,
+    pub entries: Vec<KdlEntry>,
+    pub children: Option<KdlDocument>,
+    pub format: Option<NodeFormat>,
+    pub span: Span,
+}
+
+impl std.Eq for KdlNode {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.ty != b.ty || a.name != b.name || a.entries != b.entries {
+            return false
+        }
+        match (a.children, b.children) {
+            (.None, .None) => true,
+            (.Some(ca), .Some(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+impl std.Eq for KdlDocument {
+    fn eq(a: Self, b: Self) -> bool {
+        a.nodes == b.nodes
+    }
+}
+
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x73u8, 0x6fu8, 0x6du8, 0x65u8, 0x70u8, 0x73u8, 0x65u8, 0x75u8,
+        0x64u8, 0x6fu8, 0x72u8, 0x61u8, 0x6eu8, 0x64u8, 0x6fu8, 0x6du8,
+    ])
+}
+
+pub fn KdlNode.new(name: str) -> KdlNode {
+    KdlNode {
+        ty: .None,
+        name: KdlIdentifier.new(name),
+        entries: Vec.new<KdlEntry>(),
+        children: .None,
+        format: .None,
+        span: Span.empty(0u64),
+    }
+}
+
+pub fn KdlNode.with_ty(ty: str, name: str) -> KdlNode {
+    KdlNode {
+        ty: .Some(KdlIdentifier.new(ty)),
+        name: KdlIdentifier.new(name),
+        entries: Vec.new<KdlEntry>(),
+        children: .None,
+        format: .None,
+        span: Span.empty(0u64),
+    }
+}
+
+@inline
+pub fn KdlNode.name_str(n: KdlNode) -> view str {
+    n.name.value
+}
+
+pub fn KdlNode.ty_str(n: KdlNode) -> Option<view str> {
+    if n.ty is .Some(t) { .Some(t.value) } else { .None }
+}
+
+pub fn KdlNode.set_ty(mut n: KdlNode, ty: str) {
+    n.ty = .Some(KdlIdentifier.new(ty))
+}
+
+pub fn KdlNode.clear_ty(mut n: KdlNode) {
+    n.ty = .None
+}
+
+pub fn KdlNode.push_entry(mut n: KdlNode, move entry: KdlEntry) {
+    n.entries.push(move entry)
+}
+
+pub fn KdlNode.push_arg(mut n: KdlNode, move value: KdlValue) {
+    n.entries.push(KdlEntry.arg(move value))
+}
+
+pub fn KdlNode.push_prop(mut n: KdlNode, key: str, move value: KdlValue) {
+    n.entries.push(KdlEntry.prop(key, move value))
+}
+
+/// Replaces the last property matching `key` (or appends one if absent).
+pub fn KdlNode.set_prop(mut n: KdlNode, key: str, move value: KdlValue) {
+    let i: u64 = n.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let matched: bool = if n.entries[i].name is .Some(id) { id.value == key } else { false }
+        if matched {
+            n.entries[i].value = move value
+            n.entries[i].format = .None
+            return
+        }
+    }
+    n.entries.push(KdlEntry.prop(key, move value))
+}
+
+pub fn KdlNode.set_children(mut n: KdlNode, move doc: KdlDocument) {
+    n.children = .Some(move doc)
+}
+
+pub fn KdlNode.clear_children(mut n: KdlNode) {
+    n.children = .None
+}
+
+pub fn KdlNode.push_child(mut n: KdlNode, move child: KdlNode) {
+    let prev: Option<KdlDocument> = std.mem.replace(mut n.children, .None)
+    let doc: KdlDocument = match move prev {
+        .Some(d) => move d,
+        .None => KdlDocument.new(),
+    }
+    doc.nodes.push(move child)
+    n.children = .Some(move doc)
+}
+
+/// Returns a view of the `index`-th positional argument (0-based), ignoring properties.
+pub fn KdlNode.arg(n: KdlNode, index: u64) -> Option<view KdlValue> {
+    let cur: u64 = 0u64
+    let len: u64 = n.entries.len()
+    for i in 0u64..len {
+        if n.entries[i].name.is_none() {
+            if cur == index {
+                return .Some(n.entries[i].value)
+            }
+            cur += 1u64
+        }
+    }
+    .None
+}
+
+/// Returns a view of the `index`-th positional argument entry (0-based).
+pub fn KdlNode.arg_entry(n: KdlNode, index: u64) -> Option<view KdlEntry> {
+    let cur: u64 = 0u64
+    let len: u64 = n.entries.len()
+    for i in 0u64..len {
+        if n.entries[i].name.is_none() {
+            if cur == index {
+                return .Some(n.entries[i])
+            }
+            cur += 1u64
+        }
+    }
+    .None
+}
+
+/// Returns a view of the effective value of property `key` (last definition wins per KDL spec).
+pub fn KdlNode.prop(n: KdlNode, key: str) -> Option<view KdlValue> {
+    let i: u64 = n.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if n.entries[i].name is .Some(id) {
+            if id.value == key {
+                return .Some(n.entries[i].value)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns a view of the effective property entry for `key` (last definition wins).
+pub fn KdlNode.prop_entry(n: KdlNode, key: str) -> Option<view KdlEntry> {
+    let i: u64 = n.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if n.entries[i].name is .Some(id) {
+            if id.value == key {
+                return .Some(n.entries[i])
+            }
+        }
+    }
+    .None
+}
+
+/// Returns all positional argument values in order.
+pub fn KdlNode.args(n: KdlNode) -> Vec<KdlValue> {
+    let out: Vec<KdlValue> = Vec.new<KdlValue>()
+    let len: u64 = n.entries.len()
+    for i in 0u64..len {
+        if n.entries[i].name.is_none() {
+            out.push(n.entries[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Returns deduplicated `(key, value)` properties (last definition wins per KDL spec).
+pub fn KdlNode.props(n: KdlNode) -> Vec<(str, KdlValue)> {
+    let len: u64 = n.entries.len()
+    let last_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(default_sip_key())
+    for i in 0u64..len {
+        if n.entries[i].name is .Some(id) {
+            last_idx.insert(id.value.clone(), i)
+        }
+    }
+    let out: Vec<(str, KdlValue)> = Vec.with_capacity<(str, KdlValue)>(last_idx.len())
+    for i in 0u64..len {
+        if n.entries[i].name is .Some(id) {
+            if last_idx.get_cloned_str(id.value) == .Some(i) {
+                out.push((id.value.clone(), n.entries[i].value.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Builds a HashDoS-safe `std.SecureMap` of effective properties using caller-supplied `key`.
+pub fn KdlNode.props_map(n: KdlNode, key: std.crypto.SipKey) -> std.SecureMap<str, KdlValue> {
+    let m: std.SecureMap<str, KdlValue> = std.SecureMap.with_key<str, KdlValue>(key)
+    let len: u64 = n.entries.len()
+    for i in 0u64..len {
+        if n.entries[i].name is .Some(id) {
+            m.insert(id.value.clone(), n.entries[i].value.clone())
+        }
+    }
+    m
+}
+
+/// Returns the first direct child node with matching `name`, if any.
+pub fn KdlNode.child(n: KdlNode, name: str) -> Option<KdlNode> {
+    if n.children is .Some(doc) {
+        if doc.get(name) is .Some(found) { .Some(found.to_owned()) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Removes shadowed duplicate properties on this node (keeping the rightmost one per KDL spec).
+pub fn KdlNode.dedupe_props(mut n: KdlNode) {
+    let len: u64 = n.entries.len()
+    if len <= 1u64 { return }
+    let last_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(default_sip_key())
+    let has_dup: bool = false
+    for i in 0u64..len {
+        if n.entries[i].name is .Some(id) {
+            if last_idx.contains_str(id.value) { has_dup = true }
+            last_idx.insert(id.value.clone(), i)
+        }
+    }
+    if !has_dup { return }
+    let old: Vec<KdlEntry> = std.mem.replace(mut n.entries, Vec.with_capacity<KdlEntry>(len))
+    let idx: u64 = 0u64
+    for entry in move old {
+        let keep: bool = if entry.name is .Some(id) {
+            last_idx.get_cloned_str(id.value) == .Some(idx)
+        } else {
+            true
+        }
+        if keep {
+            n.entries.push(move entry)
+        }
+        idx += 1u64
+    }
+}
+
+pub fn KdlNode.clear_format(mut n: KdlNode) {
+    n.format = .None
+}
+
+pub fn KdlNode.clear_format_recursive(mut n: KdlNode) {
+    n.format = .None
+    n.name.clear_format()
+    let prev_ty: Option<KdlIdentifier> = std.mem.replace(mut n.ty, .None)
+    if move prev_ty is .Some(t) {
+        t.clear_format()
+        n.ty = .Some(move t)
+    }
+    for e in mut n.entries {
+        e.clear_format()
+    }
+    let ch: Option<KdlDocument> = std.mem.replace(mut n.children, .None)
+    if move ch is .Some(doc) {
+        doc.clear_format_recursive()
+        n.children = .Some(move doc)
+    }
+}
+
+pub fn KdlNode.eq_exact(a: KdlNode, b: KdlNode) -> bool {
+    let ty_ok: bool = match (a.ty, b.ty) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => KdlIdentifier.eq_exact(x, y),
+        _ => false,
+    }
+    if !ty_ok || !KdlIdentifier.eq_exact(a.name, b.name) || a.format != b.format {
+        return false
+    }
+    if a.entries.len() != b.entries.len() { return false }
+    for i in 0u64..a.entries.len() {
+        if !KdlEntry.eq_exact(a.entries[i], b.entries[i]) { return false }
+    }
+    match (a.children, b.children) {
+        (.None, .None) => true,
+        (.Some(ca), .Some(cb)) => KdlDocument.eq_exact(ca, cb),
+        _ => false,
+    }
+}
+
+pub fn KdlDocument.new() -> KdlDocument {
+    KdlDocument {
+        nodes: Vec.new<KdlNode>(),
+        format: .None,
+        span: Span.empty(0u64),
+    }
+}
+
+@inline
+pub fn KdlDocument.len(doc: KdlDocument) -> u64 { doc.nodes.len() }
+
+@inline
+pub fn KdlDocument.is_empty(doc: KdlDocument) -> bool { doc.nodes.is_empty() }
+
+pub fn KdlDocument.push(mut doc: KdlDocument, move node: KdlNode) {
+    doc.nodes.push(move node)
+}
+
+/// Returns the first top-level node with matching `name`.
+pub fn KdlDocument.get(doc: KdlDocument, name: str) -> Option<view KdlNode> {
+    let len: u64 = doc.nodes.len()
+    for i in 0u64..len {
+        if doc.nodes[i].name.value == name {
+            return .Some(doc.nodes[i])
+        }
+    }
+    .None
+}
+
+/// Returns the first positional argument of the first top-level node matching `name`.
+pub fn KdlDocument.get_arg(doc: KdlDocument, name: str) -> Option<view KdlValue> {
+    let .Some(node) = doc.get(name) else { return .None }
+    node.arg(0u64)
+}
+
+/// Returns all positional arguments of the first top-level node matching `name`.
+pub fn KdlDocument.get_args(doc: KdlDocument, name: str) -> Vec<KdlValue> {
+    let .Some(node) = doc.get(name) else { return Vec.new<KdlValue>() }
+    node.args()
+}
+
+/// Returns the first argument of each `-` child node under the first node matching `name`.
+pub fn KdlDocument.get_dash_args(doc: KdlDocument, name: str) -> Vec<KdlValue> {
+    let out: Vec<KdlValue> = Vec.new<KdlValue>()
+    let .Some(node) = doc.get(name) else { return out }
+    let .Some(children) = node.children else { return out }
+    for i in 0u64..children.nodes.len() {
+        if children.nodes[i].name.value == "-" {
+            if children.nodes[i].arg(0u64) is .Some(v) {
+                out.push(v.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Returns views of all top-level nodes matching `name`.
+pub fn KdlDocument.nodes_by_name(doc: KdlDocument, name: str) -> Vec<view KdlNode> {
+    let out: Vec<view KdlNode> = Vec.new<view KdlNode>()
+    let len: u64 = doc.nodes.len()
+    for i in 0u64..len {
+        if doc.nodes[i].name.value == name {
+            let v: view KdlNode = doc.nodes[i]
+            out.push(move v)
+        }
+    }
+    out
+}
+
+pub fn KdlDocument.clear_format(mut doc: KdlDocument) {
+    doc.format = .None
+}
+
+pub fn KdlDocument.clear_format_recursive(mut doc: KdlDocument) {
+    doc.format = .None
+    for n in mut doc.nodes {
+        n.clear_format_recursive()
+    }
+}
+
+pub fn KdlDocument.dedupe_props_recursive(mut doc: KdlDocument) {
+    for n in mut doc.nodes {
+        n.dedupe_props()
+        let ch: Option<KdlDocument> = std.mem.replace(mut n.children, .None)
+        if move ch is .Some(cdoc) {
+            cdoc.dedupe_props_recursive()
+            n.children = .Some(move cdoc)
+        }
+    }
+}
+
+pub fn KdlDocument.remove_empty_children_recursive(mut doc: KdlDocument) {
+    for n in mut doc.nodes {
+        let ch: Option<KdlDocument> = std.mem.replace(mut n.children, .None)
+        if move ch is .Some(cdoc) {
+            cdoc.remove_empty_children_recursive()
+            if !cdoc.nodes.is_empty() {
+                n.children = .Some(move cdoc)
+            }
+        }
+    }
+}
+
+pub fn KdlDocument.eq_exact(a: KdlDocument, b: KdlDocument) -> bool {
+    if a.format != b.format || a.nodes.len() != b.nodes.len() { return false }
+    for i in 0u64..a.nodes.len() {
+        if !KdlNode.eq_exact(a.nodes[i], b.nodes[i]) { return false }
+    }
+    true
+}

@@ -1,0 +1,9 @@
+/// `kdl`: a pure Blood parser, AST, format-preserving roundtrip serializer, autoformatter,
+/// and KQL query engine for the KDL Document Language (v2.0.0 and v1.0.0).
+Package {
+    name: "kdl"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

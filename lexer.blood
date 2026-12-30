@@ -1,0 +1,351 @@
+/// Fast byte-slice LUT scanner and Unicode classification for KDL v2.0.0 and v1.0.0.
+namespace kdl
+
+/// Anti-DoS nesting limit for child blocks `{ ... }` and nested block comments `/* ... */`.
+pub const MAX_DEPTH: u64 = 128u64
+
+pub const CLS_DEC: u8 = 1u8
+pub const CLS_HEX: u8 = 2u8
+pub const CLS_OCT: u8 = 4u8
+pub const CLS_BIN: u8 = 8u8
+pub const CLS_V2_NON_IDENT: u8 = 16u8
+pub const CLS_V1_NON_IDENT: u8 = 32u8
+pub const CLS_DISALLOWED: u8 = 64u8
+pub const CLS_SPACE: u8 = 128u8
+
+// 256-byte ASCII classification lookup table:
+// - 0x00..=0x08: V2_NON_IDENT | V1_NON_IDENT | DISALLOWED = 112
+// - 0x09 (\t):   V2_NON_IDENT | V1_NON_IDENT | SPACE = 176
+// - 0x0A..=0x0D: V2_NON_IDENT | V1_NON_IDENT = 48
+// - 0x0E..=0x1F: V2_NON_IDENT | V1_NON_IDENT | DISALLOWED = 112
+// - 0x20 (' '):  V2_NON_IDENT | V1_NON_IDENT | SPACE = 176
+// - 0x22 ('"'):  48, 0x23 ('#'): 16, 0x28 ('('): 48, 0x29 (')'): 48, 0x2C (','): 32, 0x2F ('/'): 48
+// - 0x30..=0x31 ('0'..'1'): DEC|HEX|OCT|BIN = 15
+// - 0x32..=0x37 ('2'..'7'): DEC|HEX|OCT = 7
+// - 0x38..=0x39 ('8'..'9'): DEC|HEX = 3
+// - 0x3B (';'): 48, 0x3C ('<'): 32, 0x3D ('='): 48, 0x3E ('>'): 32
+// - 0x41..=0x46 ('A'..'F'): HEX = 2
+// - 0x5B ('['): 48, 0x5C ('\'): 48, 0x5D (']'): 48
+// - 0x61..=0x66 ('a'..'f'): HEX = 2
+// - 0x7B ('{'): 48, 0x7D ('}'): 48, 0x7F (DEL): 112
+pub const ASCII_CLASS: [u8; 256] = [
+    // 0x00..0x0F
+    112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8,
+    112u8, 176u8,  48u8,  48u8,  48u8,  48u8, 112u8, 112u8,
+    // 0x10..0x1F
+    112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8,
+    112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8, 112u8,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    176u8,   0u8,  48u8,  16u8,   0u8,   0u8,   0u8,   0u8,
+     48u8,  48u8,   0u8,   0u8,  32u8,   0u8,   0u8,  48u8,
+    // 0x30..0x3F: 0 1 2 3 4 5 6 7 8 9 : ; < = > ?
+     15u8,  15u8,   7u8,   7u8,   7u8,   7u8,   7u8,   7u8,
+      3u8,   3u8,   0u8,  48u8,  32u8,  48u8,  32u8,   0u8,
+    // 0x40..0x4F: @ A B C D E F G H I J K L M N O
+      0u8,   2u8,   2u8,   2u8,   2u8,   2u8,   2u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+    // 0x50..0x5F: P Q R S T U V W X Y Z [ \ ] ^ _
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,  48u8,  48u8,  48u8,   0u8,   0u8,
+    // 0x60..0x6F: ` a b c d e f g h i j k l m n o
+      0u8,   2u8,   2u8,   2u8,   2u8,   2u8,   2u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+    // 0x70..0x7F: p q r s t u v w x y z { | } ~ DEL
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,  48u8,   0u8,  48u8,   0u8, 112u8,
+    // 0x80..0xFF: non-ASCII UTF-8 bytes
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+]
+
+@inline
+pub fn is_ascii_digit(c: u8) -> bool {
+    (ASCII_CLASS[c.to_u64()] & CLS_DEC) != 0u8
+}
+
+@inline
+pub fn is_ascii_hex(c: u8) -> bool {
+    (ASCII_CLASS[c.to_u64()] & CLS_HEX) != 0u8
+}
+
+@inline
+pub fn is_ascii_oct(c: u8) -> bool {
+    (ASCII_CLASS[c.to_u64()] & CLS_OCT) != 0u8
+}
+
+@inline
+pub fn is_ascii_bin(c: u8) -> bool {
+    (ASCII_CLASS[c.to_u64()] & CLS_BIN) != 0u8
+}
+
+@inline
+pub fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10u64
+    } else {
+        (c - 'A').to_u64() + 10u64
+    }
+}
+
+/// Returns the byte length (0 if not) of a KDL v2 `unicode-space` at `b[pos..]`.
+@inline
+pub fn match_unicode_space_v2(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len
+    if pos >= n { return 0u64 }
+    let c0: u8 = b[pos]
+    if c0 < 128u8 {
+        return if (ASCII_CLASS[c0.to_u64()] & CLS_SPACE) != 0u8 { 1u64 } else { 0u64 }
+    }
+    // U+00A0: C2 A0
+    if c0 == 0xC2u8 && pos + 1u64 < n && b[pos + 1u64] == 0xA0u8 {
+        return 2u64
+    }
+    if pos + 2u64 < n {
+        let c1: u8 = b[pos + 1u64]
+        let c2: u8 = b[pos + 2u64]
+        // U+1680: E1 9A 80
+        if c0 == 0xE1u8 && c1 == 0x9Au8 && c2 == 0x80u8 { return 3u64 }
+        // U+2000..=U+200A (E2 80 80..8A), U+202F (E2 80 AF), U+205F (E2 81 9F)
+        if c0 == 0xE2u8 {
+            if c1 == 0x80u8 && ((c2 >= 0x80u8 && c2 <= 0x8Au8) || c2 == 0xAFu8) { return 3u64 }
+            if c1 == 0x81u8 && c2 == 0x9Fu8 { return 3u64 }
+        }
+        // U+3000: E3 80 80
+        if c0 == 0xE3u8 && c1 == 0x80u8 && c2 == 0x80u8 { return 3u64 }
+    }
+    0u64
+}
+
+/// Returns the byte length (0 if not) of a KDL v1 `unicode-space` (includes BOM U+FEFF).
+@inline
+pub fn match_unicode_space_v1(b: [u8], pos: u64) -> u64 {
+    let sp: u64 = match_unicode_space_v2(b, pos)
+    if sp > 0u64 { return sp }
+    if pos + 2u64 < b.len && b[pos] == 0xEFu8 && b[pos + 1u64] == 0xBBu8 && b[pos + 2u64] == 0xBFu8 {
+        return 3u64
+    }
+    0u64
+}
+
+/// Returns the byte length (0 if not) of a KDL v2 `newline` at `b[pos..]`.
+/// Includes CRLF, CR, LF, VT (0x0B), FF (0x0C), NEL (U+0085), LS (U+2028), PS (U+2029).
+@inline
+pub fn match_newline_v2(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len
+    if pos >= n { return 0u64 }
+    let c0: u8 = b[pos]
+    if c0 == 0x0Au8 || c0 == 0x0Bu8 || c0 == 0x0Cu8 { return 1u64 }
+    if c0 == 0x0Du8 {
+        if pos + 1u64 < n && b[pos + 1u64] == 0x0Au8 { return 2u64 }
+        return 1u64
+    }
+    if c0 == 0xC2u8 && pos + 1u64 < n && b[pos + 1u64] == 0x85u8 { return 2u64 }
+    if c0 == 0xE2u8 && pos + 2u64 < n && b[pos + 1u64] == 0x80u8 {
+        let c2: u8 = b[pos + 2u64]
+        if c2 == 0xA8u8 || c2 == 0xA9u8 { return 3u64 }
+    }
+    0u64
+}
+
+/// Returns the byte length (0 if not) of a KDL v1 `newline` (no VT 0x0B).
+@inline
+pub fn match_newline_v1(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len
+    if pos >= n { return 0u64 }
+    let c0: u8 = b[pos]
+    if c0 == 0x0Au8 || c0 == 0x0Cu8 { return 1u64 }
+    if c0 == 0x0Du8 {
+        if pos + 1u64 < n && b[pos + 1u64] == 0x0Au8 { return 2u64 }
+        return 1u64
+    }
+    if c0 == 0xC2u8 && pos + 1u64 < n && b[pos + 1u64] == 0x85u8 { return 2u64 }
+    if c0 == 0xE2u8 && pos + 2u64 < n && b[pos + 1u64] == 0x80u8 {
+        let c2: u8 = b[pos + 2u64]
+        if c2 == 0xA8u8 || c2 == 0xA9u8 { return 3u64 }
+    }
+    0u64
+}
+
+/// Returns the byte length (>0) if `b[pos..]` starts with a KDL v2 disallowed literal code point
+/// (control chars U+0000..=0008, U+000E..=001F, U+007F, bidi controls U+200E..=200F,
+/// U+202A..=202E, U+2066..=2069, or BOM U+FEFF).
+@inline
+pub fn match_disallowed_v2(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len
+    if pos >= n { return 0u64 }
+    let c0: u8 = b[pos]
+    if c0 < 128u8 {
+        return if (ASCII_CLASS[c0.to_u64()] & CLS_DISALLOWED) != 0u8 { 1u64 } else { 0u64 }
+    }
+    if pos + 2u64 < n {
+        let c1: u8 = b[pos + 1u64]
+        let c2: u8 = b[pos + 2u64]
+        if c0 == 0xE2u8 {
+            if c1 == 0x80u8 && (c2 == 0x8Eu8 || c2 == 0x8Fu8 || (c2 >= 0xAAu8 && c2 <= 0xAEu8)) {
+                return 3u64
+            }
+            if c1 == 0x81u8 && c2 >= 0xA6u8 && c2 <= 0xA9u8 {
+                return 3u64
+            }
+        }
+        if c0 == 0xEFu8 && c1 == 0xBBu8 && c2 == 0xBFu8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+/// Whether scalar `cp` is a KDL v2 disallowed literal code point (used when escaping strings).
+@inline
+pub fn is_disallowed_scalar_v2(cp: u32) -> bool {
+    cp <= 0x08u32
+        || (cp >= 0x0Eu32 && cp <= 0x1Fu32)
+        || cp == 0x7Fu32
+        || (cp >= 0x200Eu32 && cp <= 0x200Fu32)
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+        || cp == 0xFEFFu32
+}
+
+/// Scans the UTF-8 byte slice starting at `from` (past optional byte-0 BOM) and returns the
+/// `(offset, len)` of the first KDL v2 disallowed literal code point, if any.
+pub fn find_disallowed_v2(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let n: u64 = b.len
+    let i: u64 = from
+    while i < n {
+        let c0: u8 = b[i]
+        if c0 < 128u8 {
+            if (ASCII_CLASS[c0.to_u64()] & CLS_DISALLOWED) != 0u8 {
+                return .Some((i, 1u64))
+            }
+            i += 1u64
+        } else {
+            if c0 == 0xE2u8 || c0 == 0xEFu8 {
+                let dlen: u64 = match_disallowed_v2(b, i)
+                if dlen > 0u64 { return .Some((i, dlen)) }
+            }
+            let step: u64 = std.text.scalar_len(c0)
+            i = if i + step <= n { i + step } else { n }
+        }
+    }
+    .None
+}
+
+/// Returns byte length of one valid KDL v2 `identifier-char` at `b[pos..]`, or 0 if not one.
+@inline
+pub fn match_ident_char_v2(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len
+    if pos >= n { return 0u64 }
+    let c0: u8 = b[pos]
+    if c0 < 128u8 {
+        return if (ASCII_CLASS[c0.to_u64()] & CLS_V2_NON_IDENT) == 0u8 { 1u64 } else { 0u64 }
+    }
+    if match_unicode_space_v2(b, pos) > 0u64 { return 0u64 }
+    if match_newline_v2(b, pos) > 0u64 { return 0u64 }
+    if match_disallowed_v2(b, pos) > 0u64 { return 0u64 }
+    let step: u64 = std.text.scalar_len(c0)
+    if pos + step <= n { step } else { 0u64 }
+}
+
+/// Returns byte length of one valid KDL v1 `identifier-char` at `b[pos..]`, or 0 if not one.
+@inline
+pub fn match_ident_char_v1(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len
+    if pos >= n { return 0u64 }
+    let c0: u8 = b[pos]
+    if c0 < 128u8 {
+        return if (ASCII_CLASS[c0.to_u64()] & CLS_V1_NON_IDENT) == 0u8 { 1u64 } else { 0u64 }
+    }
+    if match_unicode_space_v1(b, pos) > 0u64 { return 0u64 }
+    if match_newline_v1(b, pos) > 0u64 { return 0u64 }
+    let step: u64 = std.text.scalar_len(c0)
+    if pos + step <= n { step } else { 0u64 }
+}
+
+/// Whether `s` is a valid KDL v2 bare identifier-string (can be emitted without quotes).
+pub fn is_plain_ident_v2(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len
+    if n == 0u64 { return false }
+    // Reserved bare words in KDL v2
+    if s == "true" || s == "false" || s == "null" || s == "inf" || s == "-inf" || s == "nan" {
+        return false
+    }
+    // Cannot look like a number: digit, [+-]digit, .digit, [+-].digit
+    let b0: u8 = b[0u64]
+    if is_ascii_digit(b0) { return false }
+    if (b0 == '+' || b0 == '-') && n >= 2u64 {
+        let b1: u8 = b[1u64]
+        if is_ascii_digit(b1) { return false }
+        if b1 == '.' && n >= 3u64 && is_ascii_digit(b[2u64]) { return false }
+    }
+    if b0 == '.' && n >= 2u64 && is_ascii_digit(b[1u64]) { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let step: u64 = match_ident_char_v2(b, i)
+        if step == 0u64 { return false }
+        i += step
+    }
+    true
+}
+
+/// Whether `s` is a valid KDL v1 bare identifier.
+pub fn is_plain_ident_v1(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len
+    if n == 0u64 { return false }
+    if s == "true" || s == "false" || s == "null" { return false }
+    let b0: u8 = b[0u64]
+    if is_ascii_digit(b0) { return false }
+    if (b0 == '+' || b0 == '-') && n >= 2u64 && is_ascii_digit(b[1u64]) { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let step: u64 = match_ident_char_v1(b, i)
+        if step == 0u64 { return false }
+        i += step
+    }
+    true
+}
+
+/// Computes 1-based `(line, col)` for byte offset `offset` (lazy: called only on errors).
+pub fn line_col_at(b: [u8], offset: u64) -> (u64, u64) {
+    let lim: u64 = if offset < b.len { offset } else { b.len }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        let nl: u64 = match_newline_v2(b, i)
+        if nl > 0u64 {
+            line += 1u64
+            col = 1u64
+            i += nl
+        } else {
+            let step: u64 = std.text.scalar_len(b[i])
+            i = if i + step <= lim { i + step } else { lim }
+            col += 1u64
+        }
+    }
+    (line, col)
+}
+
+/// Helper to construct a `KdlError` at `span` inside `b`.
+pub fn make_error(b: [u8], kind: ErrorKind, span: Span, message: str, help: Option<str>) -> KdlError {
+    let (line, col): (u64, u64) = line_col_at(b, span.start)
+    KdlError { kind, span, line, col, message: message.clone(), help: help.clone() }
+}

@@ -1,0 +1,143 @@
+/// KDL v1.0.0 compatibility, version header detection (`/- kdl-version 1/2`),
+/// `parse_auto` fallback, and v1/v2 serialization tests.
+namespace kdl
+
+test "detect_version parses explicit version directives" {
+    assert detect_version("/- kdl-version 1\nnode \"a\"\n") == .Some(.V1)
+    assert detect_version("/- kdl-version 2\nnode a\n") == .Some(.V2)
+    assert detect_version("\u{feff}/- kdl-version 1\nnode 1") == .Some(.V1)
+    assert detect_version("\u{feff}/-\tkdl-version  2  \r\nnode 1") == .Some(.V2)
+    assert detect_version("/-kdl-version 1") == .Some(.V1)
+    assert detect_version("/- kdl-version 3\nnode 1") == .None
+    assert detect_version("node 1 2 3") == .None
+    assert detect_version("/- node 1") == .None
+}
+
+test "kdl v1 basic values, keywords, strings, raw strings, and escapes" {
+    let src: str = "node \"hello\\n\\/world\" r\"raw\\nstr\" r#\"has \"quote\" inside\"# true false null 42 -7 0x1a_b 0o77 0b1010 3.14e-2\n"
+    let doc: KdlDocument = parse_v1(src)?
+    assert doc.nodes.len() == 1u64
+    let n: KdlNode = doc.nodes[0u64].clone()
+    assert n.name_str() == "node"
+    assert n.arg(0u64) == .Some(.String { v: "hello\n/world" })
+    assert n.arg(1u64) == .Some(.String { v: "raw\\nstr" })
+    assert n.arg(2u64) == .Some(.String { v: "has \"quote\" inside" })
+    assert n.arg(3u64) == .Some(.Bool { v: true })
+    assert n.arg(4u64) == .Some(.Bool { v: false })
+    assert n.arg(5u64) == .Some(.Null)
+    assert n.arg(6u64) == .Some(KdlValue.int(42i64))
+    assert n.arg(7u64) == .Some(KdlValue.int(-7i64))
+    assert n.arg(8u64) == .Some(KdlValue.int(0x1abi64))
+    assert n.arg(9u64) == .Some(KdlValue.int(63i64))
+    assert n.arg(10u64) == .Some(KdlValue.int(10i64))
+    assert n.arg(11u64) == .Some(.Float { v: 0.0314 })
+    // Format-preserving roundtrip for v1 doc
+    assert to_string(doc) == src
+}
+
+test "kdl v1 literal multiline strings and raw multiline strings" {
+    let src: str = "msg \"line 1\nline 2\" r#\"raw\nline 2\"#\n"
+    let doc: KdlDocument = parse_v1(src)?
+    assert doc.nodes[0u64].arg(0u64) == .Some(.String { v: "line 1\nline 2" })
+    assert doc.nodes[0u64].arg(1u64) == .Some(.String { v: "raw\nline 2" })
+}
+
+test "kdl v1 properties, types, children, comments, slashdash, and esclines" {
+    let src: str = """
+// header comment
+/* nested /* block */ comment */
+/- skipped-node 1 2
+(u8)server host="localhost" port=(u16)8080 \\
+    enabled=true /- debug=false {
+    /- child-skipped
+    route "/api" method="GET" /- { ignored-block }
+}
+"""
+    let doc: KdlDocument = parse_v1(src)?
+    assert doc.nodes.len() == 1u64
+    let srv: KdlNode = doc.nodes[0u64].clone()
+    assert srv.ty_str() == .Some("u8")
+    assert srv.name_str() == "server"
+    assert srv.prop("host") == .Some(.String { v: "localhost" })
+    assert srv.prop("port") == .Some(KdlValue.int(8080i64))
+    assert srv.prop("enabled") == .Some(.Bool { v: true })
+    assert srv.prop("debug").is_none()
+    let .Some(port_entry) = srv.prop_entry("port") else {
+        std.r#test.fail_msg("missing port entry")
+        return
+    }
+    assert port_entry.ty_name() == .Some("u16")
+    let .Some(ch) = srv.children else {
+        std.r#test.fail_msg("missing children")
+        return
+    }
+    assert ch.nodes.len() == 1u64
+    assert ch.nodes[0u64].name_str() == "route"
+}
+
+test "kdl v1 rejects bare string arguments and v2-only syntax" {
+    let bad_v1: [str; 6] = [
+        "node bare-arg",
+        "node #true",
+        "node #inf",
+        "node key = \"spaced-eq\"",
+        "( spaced )node",
+        "node \"bad\\s\"",
+    ]
+    let rejected: u64 = 0u64
+    for i in 0u64..bad_v1.len {
+        let ok: bool = try {
+            let _ = parse_v1(bad_v1[i])?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+        if ok {
+            std.r#test.fail_msg("v1 unexpectedly accepted: ${bad_v1[i]}")
+            return
+        }
+        rejected += 1u64
+    }
+    assert rejected == bad_v1.len
+}
+
+test "parse_auto detects explicit v1/v2 markers and falls back cleanly" {
+    // Explicit v1 marker
+    let (d1, v1): (KdlDocument, KdlVersion) = parse_auto("/- kdl-version 1\nflag true\n")?
+    assert v1 == .V1
+    assert d1.get_arg("flag") == .Some(.Bool { v: true })
+
+    // Explicit v2 marker
+    let (d2, v2): (KdlDocument, KdlVersion) = parse_auto("/- kdl-version 2\nflag #true\n")?
+    assert v2 == .V2
+    assert d2.get_arg("flag") == .Some(.Bool { v: true })
+
+    // No marker, v2 document
+    let (d3, v3): (KdlDocument, KdlVersion) = parse_auto("item bare-string #false #inf\n")?
+    assert v3 == .V2
+    assert d3.nodes[0u64].arg(0u64) == .Some(.String { v: "bare-string" })
+    assert d3.nodes[0u64].arg(1u64) == .Some(.Bool { v: false })
+
+    // No marker, v1-only document (fallback from v2 to v1)
+    let (d4, v4): (KdlDocument, KdlVersion) = parse_auto("item r#\"legacy\"# true null\n")?
+    assert v4 == .V1
+    assert d4.nodes[0u64].arg(0u64) == .Some(.String { v: "legacy" })
+    assert d4.nodes[0u64].arg(1u64) == .Some(.Bool { v: true })
+    assert d4.nodes[0u64].arg(2u64) == .Some(.Null)
+}
+
+test "to_v1_string and v2 format convert between versions cleanly" {
+    let doc_v2: KdlDocument = parse_v2("config mode=fast enabled=#true empty=#null count=42\n")?
+    let as_v1: str = to_v1_string(doc_v2)
+    assert as_v1 == "config mode=\"fast\" enabled=true empty=null count=42\n"
+    let reparsed_v1: KdlDocument = parse_v1(as_v1)?
+    assert reparsed_v1 == doc_v2
+
+    let as_v2: str = format(reparsed_v1)
+    assert as_v2 == "config mode=fast enabled=#true empty=#null count=42\n"
+    let reparsed_v2: KdlDocument = parse_v2(as_v2)?
+    assert reparsed_v2 == doc_v2
+}

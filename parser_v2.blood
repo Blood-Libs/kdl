@@ -1,0 +1,1485 @@
+/// Complete KDL v2.0.0 recursive-descent parser with full format preservation and
+/// anti-DoS nesting bounds.
+namespace kdl
+
+@derive(Copy)
+priv struct V2Parser {
+    priv pos: u64,
+    priv depth: u64,
+}
+
+@derive(Copy)
+priv struct MlLine {
+    priv raw_start: u64,
+    priv raw_end: u64,
+    priv ws_only: bool,
+}
+
+/// Parses a KDL v2.0.0 document from a UTF-8 string.
+pub fn parse(input: str) -> KdlDocument fails { KdlError } {
+    parse_v2(input)?
+}
+
+/// Parses a KDL v2.0.0 document from raw bytes, validating UTF-8 first.
+pub fn parse_bytes(bytes: [u8]) -> KdlDocument fails { KdlError } {
+    let s: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            fail KdlError {
+                kind: .InvalidUtf8,
+                span: Span.new(at, at),
+                line: 1u64,
+                col: 1u64,
+                message: "input is not valid UTF-8",
+                help: .None,
+            }
+        }
+    }
+    parse_v2(s)?
+}
+
+/// Parses a KDL v2.0.0 document from a UTF-8 string.
+pub fn parse_v2(input: str) -> KdlDocument fails { KdlError } {
+    let b: [u8] = input
+    let p: V2Parser = V2Parser { pos: 0u64, depth: 0u64 }
+    let has_bom: bool = b.len >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
+    if has_bom {
+        p.pos = 3u64
+    }
+    if find_disallowed_v2(b, p.pos) is .Some((at, dlen)) {
+        fail make_error(
+            b,
+            .DisallowedCodePoint,
+            Span.new(at, at + dlen),
+            "disallowed literal Unicode code point in KDL v2 document",
+            .Some("Control characters, bidi controls, and non-initial BOM must be escaped inside strings."),
+        )
+    }
+    let doc: KdlDocument = parse_nodes_v2(mut p, input, b, false)?
+    if p.pos < b.len {
+        fail make_error(
+            b,
+            .UnexpectedChar,
+            Span.new(p.pos, p.pos + std.text.scalar_len(b[p.pos])),
+            "unexpected trailing content at end of document",
+            .None,
+        )
+    }
+    if has_bom {
+        let prev_fmt: Option<DocFormat> = std.mem.replace(mut doc.format, .None)
+        let df: DocFormat = match move prev_fmt {
+            .Some(f) => move f,
+            .None => DocFormat { leading: "", trailing: "" },
+        }
+        let led: std.text.Builder = std.text.Builder.with_capacity(3u64 + df.leading.len())
+        led.push_str("\u{FEFF}")
+        led.push_str(df.leading)
+        df.leading = led.finish()
+        doc.format = .Some(move df)
+    }
+    doc
+}
+
+/// Parses a single KDL v2.0.0 node (with optional surrounding whitespace/comments).
+pub fn parse_node(input: str) -> KdlNode fails { KdlError } {
+    let doc: KdlDocument = parse_v2(input)?
+    if doc.nodes.len() != 1u64 {
+        let b: [u8] = input
+        fail make_error(b, .UnexpectedChar, Span.new(0u64, b.len), "expected exactly one KDL node", .None)
+    }
+    doc.nodes[0u64].clone()
+}
+
+/// Parses a single KDL v2.0.0 entry (argument or property).
+pub fn parse_entry(input: str) -> KdlEntry fails { KdlError } {
+    let b: [u8] = input
+    if find_disallowed_v2(b, 0u64) is .Some((at, dlen)) {
+        fail make_error(b, .DisallowedCodePoint, Span.new(at, at + dlen), "disallowed code point", .None)
+    }
+    let p: V2Parser = V2Parser { pos: 0u64, depth: 0u64 }
+    let lead_start: u64 = p.pos
+    let _ = skip_line_space_v2(mut p, b)?
+    let lead_end: u64 = p.pos
+    let entry: KdlEntry = parse_entry_v2(mut p, input, b, input[lead_start..lead_end].clone())?
+    let trail_start: u64 = p.pos
+    let _ = skip_line_space_v2(mut p, b)?
+    if p.pos < b.len {
+        fail make_error(b, .UnexpectedChar, Span.new(p.pos, b.len), "unexpected trailing content after entry", .None)
+    }
+    let prev_fmt: Option<EntryFormat> = std.mem.replace(mut entry.format, .None)
+    if move prev_fmt is .Some(ef) {
+        ef.trailing = input[trail_start..p.pos].clone()
+        entry.format = .Some(move ef)
+    }
+    entry
+}
+
+/// Parses a single KDL v2.0.0 identifier (bare, quoted, or raw string).
+pub fn parse_identifier(input: str) -> KdlIdentifier fails { KdlError } {
+    let b: [u8] = input
+    if find_disallowed_v2(b, 0u64) is .Some((at, dlen)) {
+        fail make_error(b, .DisallowedCodePoint, Span.new(at, at + dlen), "disallowed code point", .None)
+    }
+    let p: V2Parser = V2Parser { pos: 0u64, depth: 0u64 }
+    let id: KdlIdentifier = parse_string_ident_v2(mut p, input, b)?
+    if p.pos < b.len {
+        fail make_error(b, .InvalidIdentifier, Span.new(p.pos, b.len), "unexpected trailing characters after identifier", .None)
+    }
+    id
+}
+
+/// Parses a single KDL v2.0.0 scalar value.
+pub fn parse_value(input: str) -> KdlValue fails { KdlError } {
+    let b: [u8] = input
+    if find_disallowed_v2(b, 0u64) is .Some((at, dlen)) {
+        fail make_error(b, .DisallowedCodePoint, Span.new(at, at + dlen), "disallowed code point", .None)
+    }
+    let p: V2Parser = V2Parser { pos: 0u64, depth: 0u64 }
+    let (val, _): (KdlValue, str) = parse_raw_value_v2(mut p, input, b)?
+    if p.pos < b.len {
+        fail make_error(b, .UnexpectedChar, Span.new(p.pos, b.len), "unexpected trailing characters after value", .None)
+    }
+    val
+}
+
+// ============================================================================
+// Whitespace, comments, esclines, slashdash
+// ============================================================================
+
+priv fn skip_block_comment_v2(mut p: V2Parser, b: [u8]) fails { KdlError } {
+    let start: u64 = p.pos
+    p.pos += 2u64
+    let cdepth: u64 = 1u64
+    while p.pos < b.len {
+        let c: u8 = b[p.pos]
+        if c == '/' && p.pos + 1u64 < b.len && b[p.pos + 1u64] == '*' {
+            cdepth += 1u64
+            if cdepth > MAX_DEPTH {
+                fail make_error(b, .MaxDepthExceeded, Span.new(p.pos, p.pos + 2u64), "block comment nesting limit exceeded", .None)
+            }
+            p.pos += 2u64
+        } else if c == '*' && p.pos + 1u64 < b.len && b[p.pos + 1u64] == '/' {
+            cdepth -= 1u64
+            p.pos += 2u64
+            if cdepth == 0u64 { return }
+        } else if c < 128u8 {
+            p.pos += 1u64
+        } else {
+            let step: u64 = std.text.scalar_len(c)
+            p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+        }
+    }
+    fail make_error(b, .UnclosedComment, Span.new(start, b.len), "unterminated multi-line comment `/*`", .Some("Close every nested `/*` with a matching `*/`."))
+}
+
+priv fn skip_line_comment_v2(mut p: V2Parser, b: [u8]) {
+    p.pos += 2u64
+    while p.pos < b.len {
+        let nl: u64 = match_newline_v2(b, p.pos)
+        if nl > 0u64 {
+            p.pos += nl
+            return
+        }
+        let c: u8 = b[p.pos]
+        if c < 128u8 {
+            p.pos += 1u64
+        } else {
+            let step: u64 = std.text.scalar_len(c)
+            p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+        }
+    }
+}
+
+priv fn skip_ws_zero_v2(mut p: V2Parser, b: [u8]) -> bool fails { KdlError } {
+    let any_ws: bool = false
+    while p.pos < b.len {
+        let sp: u64 = match_unicode_space_v2(b, p.pos)
+        if sp > 0u64 {
+            p.pos += sp
+            any_ws = true
+        } else if b[p.pos] == '/' && p.pos + 1u64 < b.len && b[p.pos + 1u64] == '*' {
+            skip_block_comment_v2(mut p, b)?
+            any_ws = true
+        } else {
+            break
+        }
+    }
+    any_ws
+}
+
+priv fn try_escline_v2(mut p: V2Parser, b: [u8]) -> bool fails { KdlError } {
+    if p.pos >= b.len || b[p.pos] != '\\' { return false }
+    let start: u64 = p.pos
+    p.pos += 1u64
+    let _ = skip_ws_zero_v2(mut p, b)?
+    if p.pos >= b.len {
+        return true
+    }
+    if b[p.pos] == '/' && p.pos + 1u64 < b.len && b[p.pos + 1u64] == '/' {
+        skip_line_comment_v2(mut p, b)
+        return true
+    }
+    let nl: u64 = match_newline_v2(b, p.pos)
+    if nl > 0u64 {
+        p.pos += nl
+        return true
+    }
+    fail make_error(
+        b,
+        .UnexpectedChar,
+        Span.new(start, p.pos + 1u64),
+        "invalid line continuation escape `\\`",
+        .Some("Line continuation `\\` may only be followed by whitespace, comments, and a newline or EOF."),
+    )
+}
+
+priv fn skip_node_space_v2(mut p: V2Parser, b: [u8]) -> bool fails { KdlError } {
+    let any_sp: bool = false
+    loop {
+        let w: bool = skip_ws_zero_v2(mut p, b)?
+        let e: bool = try_escline_v2(mut p, b)?
+        if w || e {
+            any_sp = true
+        } else {
+            break
+        }
+    }
+    any_sp
+}
+
+priv fn skip_line_space_v2(mut p: V2Parser, b: [u8]) -> bool fails { KdlError } {
+    let any_sp: bool = false
+    loop {
+        let ns: bool = skip_node_space_v2(mut p, b)?
+        if ns {
+            any_sp = true
+            continue
+        }
+        let nl: u64 = match_newline_v2(b, p.pos)
+        if nl > 0u64 {
+            p.pos += nl
+            any_sp = true
+            continue
+        }
+        if p.pos + 1u64 < b.len && b[p.pos] == '/' && b[p.pos + 1u64] == '/' {
+            skip_line_comment_v2(mut p, b)
+            any_sp = true
+            continue
+        }
+        break
+    }
+    any_sp
+}
+
+@inline
+priv fn at_slashdash(b: [u8], pos: u64) -> bool {
+    pos + 1u64 < b.len && b[pos] == '/' && b[pos + 1u64] == '-'
+}
+
+priv fn consume_slashdash_v2(mut p: V2Parser, b: [u8]) fails { KdlError } {
+    p.pos += 2u64
+    let _ = skip_line_space_v2(mut p, b)?
+}
+
+priv fn at_node_terminator_v2(b: [u8], pos: u64, in_children: bool) -> bool {
+    if pos >= b.len { return true }
+    let c: u8 = b[pos]
+    if c == ';' { return true }
+    if in_children && c == '}' { return true }
+    if match_newline_v2(b, pos) > 0u64 { return true }
+    if c == '/' && pos + 1u64 < b.len && b[pos + 1u64] == '/' { return true }
+    false
+}
+
+priv fn consume_node_terminator_v2(mut p: V2Parser, b: [u8]) -> bool {
+    if p.pos >= b.len { return false }
+    let c: u8 = b[p.pos]
+    if c == ';' {
+        p.pos += 1u64
+        return true
+    }
+    let nl: u64 = match_newline_v2(b, p.pos)
+    if nl > 0u64 {
+        p.pos += nl
+        return true
+    }
+    if c == '/' && p.pos + 1u64 < b.len && b[p.pos + 1u64] == '/' {
+        skip_line_comment_v2(mut p, b)
+        return true
+    }
+    false
+}
+
+priv fn check_value_terminator_v2(b: [u8], pos: u64, val_start: u64) fails { KdlError } {
+    if pos >= b.len { return }
+    let c: u8 = b[pos]
+    if c == '=' || c == ')' || c == '{' || c == '}' || c == ';' || c == '\\' {
+        return
+    }
+    if match_unicode_space_v2(b, pos) > 0u64 { return }
+    if match_newline_v2(b, pos) > 0u64 { return }
+    if c == '/' && pos + 1u64 < b.len && (b[pos + 1u64] == '/' || b[pos + 1u64] == '*') {
+        return
+    }
+    fail make_error(
+        b,
+        .MissingWhitespace,
+        Span.new(val_start, pos + std.text.scalar_len(c)),
+        "expected whitespace or delimiter after value",
+        .Some("Separate adjacent tokens with whitespace or a node terminator."),
+    )
+}
+
+// ============================================================================
+// Document / Nodes / Base-node
+// ============================================================================
+
+priv fn parse_nodes_v2(mut p: V2Parser, src: str, b: [u8], in_children: bool) -> KdlDocument fails { KdlError } {
+    let doc_start: u64 = p.pos
+    let nodes: Vec<KdlNode> = Vec.new<KdlNode>()
+    let doc_leading: str = ""
+    let doc_trailing: str = ""
+    loop {
+        let lead_start: u64 = p.pos
+        loop {
+            let _ = skip_line_space_v2(mut p, b)?
+            if at_slashdash(b, p.pos) {
+                consume_slashdash_v2(mut p, b)?
+                if p.pos >= b.len || (in_children && b[p.pos] == '}') || b[p.pos] == ';' {
+                    fail make_error(b, .InvalidSlashdash, Span.new(p.pos, p.pos), "expected node after slashdash `/-`", .None)
+                }
+                let _ = parse_base_node_v2(mut p, src, b, in_children, "")?
+                let _ = skip_node_space_v2(mut p, b)?
+                if !consume_node_terminator_v2(mut p, b) {
+                    if p.pos < b.len && !(in_children && b[p.pos] == '}') {
+                        fail make_error(b, .UnexpectedChar, Span.new(p.pos, p.pos + 1u64), "expected node terminator after slashdashed node", .None)
+                    }
+                }
+                continue
+            }
+            break
+        }
+        let lead_end: u64 = p.pos
+        if p.pos >= b.len || (in_children && b[p.pos] == '}') {
+            if nodes.is_empty() {
+                doc_leading = src[lead_start..lead_end].clone()
+            } else {
+                doc_trailing = src[lead_start..lead_end].clone()
+            }
+            break
+        }
+        let leading_str: str = src[lead_start..lead_end].clone()
+        let node: KdlNode = parse_base_node_v2(mut p, src, b, in_children, move leading_str)?
+        let term_start: u64 = p.pos
+        let had_term: bool = consume_node_terminator_v2(mut p, b)
+        let term_str: str = src[term_start..p.pos].clone()
+        let prev_nf: Option<NodeFormat> = std.mem.replace(mut node.format, .None)
+        if move prev_nf is .Some(nf) {
+            nf.terminator = move term_str
+            node.format = .Some(move nf)
+        }
+        nodes.push(move node)
+        if !had_term {
+            if p.pos >= b.len || (in_children && b[p.pos] == '}') {
+                break
+            }
+            fail make_error(
+                b,
+                .UnexpectedChar,
+                Span.new(p.pos, p.pos + std.text.scalar_len(b[p.pos])),
+                "expected `;` or newline after node",
+                .Some("Terminate each node with `;` or a newline before starting the next node."),
+            )
+        }
+    }
+    KdlDocument {
+        nodes,
+        format: .Some(DocFormat { leading: doc_leading, trailing: doc_trailing }),
+        span: Span.new(doc_start, p.pos),
+    }
+}
+
+priv fn parse_type_v2(mut p: V2Parser, src: str, b: [u8]) -> (str, KdlIdentifier, str) fails { KdlError } {
+    let open_pos: u64 = p.pos
+    p.pos += 1u64
+    let before_start: u64 = p.pos
+    let _ = skip_node_space_v2(mut p, b)?
+    let before_ty: str = src[before_start..p.pos].clone()
+    if p.pos >= b.len || b[p.pos] == ')' || at_slashdash(b, p.pos) {
+        fail make_error(
+            b,
+            .InvalidTypeAnnotation,
+            Span.new(open_pos, if p.pos < b.len { p.pos + 1u64 } else { b.len }),
+            "invalid or empty type annotation",
+            .Some("Type annotations must contain a valid KDL string or identifier inside `(...)`."),
+        )
+    }
+    let id: KdlIdentifier = parse_string_ident_v2(mut p, src, b)?
+    let after_start: u64 = p.pos
+    let _ = skip_node_space_v2(mut p, b)?
+    let after_ty: str = src[after_start..p.pos].clone()
+    if p.pos >= b.len || b[p.pos] != ')' {
+        fail make_error(
+            b,
+            .InvalidTypeAnnotation,
+            Span.new(open_pos, p.pos),
+            "expected closing `)` for type annotation",
+            .None,
+        )
+    }
+    p.pos += 1u64
+    (before_ty, id, after_ty)
+}
+
+priv fn parse_base_node_v2(
+    mut p: V2Parser,
+    src: str,
+    b: [u8],
+    in_children: bool,
+    move leading: str,
+) -> KdlNode fails { KdlError } {
+    let node_start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .UnexpectedEof, Span.empty(p.pos), "expected node name", .None)
+    }
+    if b[p.pos] == '{' {
+        fail make_error(
+            b,
+            .UnexpectedChar,
+            Span.new(p.pos, p.pos + 1u64),
+            "found child block `{` instead of node name",
+            .Some("Did you forget to add the node name or terminate the previous node?"),
+        )
+    }
+    if b[p.pos] == ';' || b[p.pos] == '}' {
+        fail make_error(b, .UnexpectedChar, Span.new(p.pos, p.pos + 1u64), "expected node name", .None)
+    }
+
+    let ty: Option<KdlIdentifier> = .None
+    let before_ty_name: str = ""
+    let after_ty_name: str = ""
+    let after_ty: str = ""
+    if b[p.pos] == '(' {
+        let (bty, tid, aty): (str, KdlIdentifier, str) = parse_type_v2(mut p, src, b)?
+        before_ty_name = move bty
+        ty = .Some(move tid)
+        after_ty_name = move aty
+        let at_start: u64 = p.pos
+        let _ = skip_node_space_v2(mut p, b)?
+        after_ty = src[at_start..p.pos].clone()
+    }
+
+    if p.pos >= b.len || at_slashdash(b, p.pos) || at_node_terminator_v2(b, p.pos, in_children) || b[p.pos] == '{' {
+        fail make_error(
+            b,
+            .InvalidIdentifier,
+            Span.new(p.pos, p.pos),
+            "expected node name",
+            .Some("A node name can be an identifier string, quoted string, or raw string."),
+        )
+    }
+    let name: KdlIdentifier = parse_string_ident_v2(mut p, src, b)?
+
+    let entries: Vec<KdlEntry> = Vec.new<KdlEntry>()
+    let trivia_start: u64 = p.pos
+    let in_children_phase: bool = false
+    let children: Option<KdlDocument> = .None
+    let before_children: str = ""
+    let before_terminator: str = ""
+
+    // Entries loop
+    loop {
+        let sp_start: u64 = p.pos
+        let has_sp: bool = skip_node_space_v2(mut p, b)?
+        if at_node_terminator_v2(b, p.pos, in_children) {
+            before_terminator = src[trivia_start..p.pos].clone()
+            break
+        }
+        if p.pos < b.len && b[p.pos] == '{' {
+            before_children = src[trivia_start..p.pos].clone()
+            in_children_phase = true
+            break
+        }
+        if at_slashdash(b, p.pos) {
+            if !has_sp {
+                fail make_error(
+                    b,
+                    .MissingWhitespace,
+                    Span.new(sp_start, p.pos + 2u64),
+                    "expected whitespace before slashdash `/-`",
+                    .None,
+                )
+            }
+            let sd_pos: u64 = p.pos
+            consume_slashdash_v2(mut p, b)?
+            if p.pos < b.len && b[p.pos] == '{' {
+                // Transition to children phase: consume this slashdashed child block
+                let _ = parse_children_v2(mut p, src, b)?
+                in_children_phase = true
+                break
+            }
+            if at_node_terminator_v2(b, p.pos, in_children) {
+                fail make_error(b, .InvalidSlashdash, Span.new(sd_pos, p.pos), "expected entry or child block after `/-`", .None)
+            }
+            let _ = parse_entry_v2(mut p, src, b, "")?
+            continue
+        }
+        if !has_sp {
+            fail make_error(
+                b,
+                .MissingWhitespace,
+                Span.new(sp_start, p.pos + std.text.scalar_len(b[p.pos])),
+                "expected whitespace before node argument or property",
+                .None,
+            )
+        }
+        let entry_leading: str = src[trivia_start..p.pos].clone()
+        let entry: KdlEntry = parse_entry_v2(mut p, src, b, move entry_leading)?
+        entries.push(move entry)
+        trivia_start = p.pos
+    }
+
+    // Children phase (optional real `{ ... }` surrounded by any number of `/- { ... }`)
+    if in_children_phase {
+        let after_real_start: u64 = trivia_start
+        loop {
+            let sp_start: u64 = p.pos
+            let has_sp: bool = skip_node_space_v2(mut p, b)?
+            if p.pos < b.len && b[p.pos] == '{' {
+                if children.is_some() {
+                    fail make_error(
+                        b,
+                        .DuplicateChildrenBlock,
+                        Span.new(p.pos, p.pos + 1u64),
+                        "a node may have at most one non-slashdashed children block",
+                        .None,
+                    )
+                }
+                if before_children.is_empty() && trivia_start < p.pos {
+                    before_children = src[trivia_start..p.pos].clone()
+                }
+                let cdoc: KdlDocument = parse_children_v2(mut p, src, b)?
+                children = .Some(move cdoc)
+                after_real_start = p.pos
+                continue
+            }
+            if at_slashdash(b, p.pos) {
+                let sd_pos: u64 = p.pos
+                consume_slashdash_v2(mut p, b)?
+                if p.pos >= b.len || b[p.pos] != '{' {
+                    fail make_error(
+                        b,
+                        .InvalidSlashdash,
+                        Span.new(sd_pos, p.pos),
+                        "only slashdashed children blocks `/- { ... }` are permitted in children position",
+                        .None,
+                    )
+                }
+                let _ = parse_children_v2(mut p, src, b)?
+                continue
+            }
+            let _ = has_sp
+            let _ = sp_start
+            before_terminator = src[after_real_start..p.pos].clone()
+            break
+        }
+    }
+
+    KdlNode {
+        ty,
+        name,
+        entries,
+        children,
+        format: .Some(NodeFormat {
+            leading,
+            before_ty_name,
+            after_ty_name,
+            after_ty,
+            before_children,
+            before_terminator,
+            terminator: "",
+            trailing: "",
+        }),
+        span: Span.new(node_start, p.pos),
+    }
+}
+
+priv fn parse_children_v2(mut p: V2Parser, src: str, b: [u8]) -> KdlDocument fails { KdlError } {
+    let open_pos: u64 = p.pos
+    if p.depth >= MAX_DEPTH {
+        fail make_error(b, .MaxDepthExceeded, Span.new(open_pos, open_pos + 1u64), "maximum nesting depth exceeded", .None)
+    }
+    p.pos += 1u64
+    p.depth += 1u64
+    let doc: KdlDocument = parse_nodes_v2(mut p, src, b, true)?
+    p.depth -= 1u64
+    if p.pos >= b.len || b[p.pos] != '}' {
+        fail make_error(b, .UnclosedChildren, Span.new(open_pos, p.pos), "unclosed children block: expected `}`", .None)
+    }
+    p.pos += 1u64
+    doc
+}
+
+// ============================================================================
+// Entry / Value
+// ============================================================================
+
+priv fn looks_like_number_start(b: [u8], pos: u64) -> bool {
+    if pos >= b.len { return false }
+    let c0: u8 = b[pos]
+    if is_ascii_digit(c0) { return true }
+    if (c0 == '+' || c0 == '-') && pos + 1u64 < b.len {
+        let c1: u8 = b[pos + 1u64]
+        if is_ascii_digit(c1) { return true }
+        if c1 == '.' && pos + 2u64 < b.len && is_ascii_digit(b[pos + 2u64]) { return true }
+    }
+    if c0 == '.' && pos + 1u64 < b.len && is_ascii_digit(b[pos + 1u64]) { return true }
+    false
+}
+
+priv fn looks_like_raw_string_start(b: [u8], pos: u64) -> bool {
+    let i: u64 = pos
+    while i < b.len && b[i] == '#' { i += 1u64 }
+    i > pos && i < b.len && b[i] == '"'
+}
+
+priv fn parse_entry_v2(mut p: V2Parser, src: str, b: [u8], move leading: str) -> KdlEntry fails { KdlError } {
+    let start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .UnexpectedEof, Span.empty(p.pos), "expected entry value or property", .None)
+    }
+    let c: u8 = b[p.pos]
+    // Typed argument: `(type) value` (type cannot precede a property key)
+    if c == '(' {
+        let (bty, tid, aty): (str, KdlIdentifier, str) = parse_type_v2(mut p, src, b)?
+        let at_start: u64 = p.pos
+        let _ = skip_node_space_v2(mut p, b)?
+        let after_ty: str = src[at_start..p.pos].clone()
+        if p.pos >= b.len || at_slashdash(b, p.pos) {
+            fail make_error(b, .InvalidTypeAnnotation, Span.new(start, p.pos), "expected value after type annotation", .None)
+        }
+        let (val, raw): (KdlValue, str) = parse_raw_value_v2(mut p, src, b)?
+        // Reject `(type)key=val`
+        let save: u64 = p.pos
+        let _ = skip_node_space_v2(mut p, b)?
+        if p.pos < b.len && b[p.pos] == '=' {
+            fail make_error(
+                b,
+                .InvalidTypeAnnotation,
+                Span.new(start, p.pos + 1u64),
+                "type annotation cannot precede a property key",
+                .Some("Place the type annotation after `=`, e.g. `key=(type)value`."),
+            )
+        }
+        p.pos = save
+        return KdlEntry {
+            ty: .Some(move tid),
+            name: .None,
+            value: move val,
+            format: .Some(EntryFormat {
+                value_repr: move raw,
+                after_ty: move after_ty,
+                before_ty_name: move bty,
+                after_ty_name: move aty,
+                leading,
+                after_key: "",
+                after_eq: "",
+                trailing: "",
+            }),
+            span: Span.new(start, p.pos),
+        }
+    }
+
+    // Non-string value: keyword (`#true` etc.) or number
+    if (c == '#' && !looks_like_raw_string_start(b, p.pos)) || looks_like_number_start(b, p.pos) {
+        let (val, raw): (KdlValue, str) = parse_raw_value_v2(mut p, src, b)?
+        return KdlEntry {
+            ty: .None,
+            name: .None,
+            value: move val,
+            format: .Some(EntryFormat {
+                value_repr: move raw,
+                after_ty: "",
+                before_ty_name: "",
+                after_ty_name: "",
+                leading,
+                after_key: "",
+                after_eq: "",
+                trailing: "",
+            }),
+            span: Span.new(start, p.pos),
+        }
+    }
+
+    // String: could be a property key (`key = val`) or a string argument
+    let ident: KdlIdentifier = parse_string_ident_v2(mut p, src, b)?
+    let after_ident: u64 = p.pos
+    let _ = skip_node_space_v2(mut p, b)?
+    if p.pos < b.len && b[p.pos] == '=' {
+        let after_key: str = src[after_ident..p.pos].clone()
+        p.pos += 1u64
+        let after_eq_start: u64 = p.pos
+        let _ = skip_node_space_v2(mut p, b)?
+        let after_eq: str = src[after_eq_start..p.pos].clone()
+        if p.pos >= b.len || at_slashdash(b, p.pos) {
+            fail make_error(b, .UnexpectedChar, Span.new(start, p.pos), "expected property value after `=`", .None)
+        }
+        let prop_ty: Option<KdlIdentifier> = .None
+        let bty: str = ""
+        let aty: str = ""
+        let after_ty: str = ""
+        if b[p.pos] == '(' {
+            let (bt, tid, at): (str, KdlIdentifier, str) = parse_type_v2(mut p, src, b)?
+            bty = move bt
+            prop_ty = .Some(move tid)
+            aty = move at
+            let at_start: u64 = p.pos
+            let _ = skip_node_space_v2(mut p, b)?
+            after_ty = src[at_start..p.pos].clone()
+            if p.pos >= b.len || at_slashdash(b, p.pos) {
+                fail make_error(b, .InvalidTypeAnnotation, Span.new(start, p.pos), "expected property value after type annotation", .None)
+            }
+        }
+        let (val, raw): (KdlValue, str) = parse_raw_value_v2(mut p, src, b)?
+        return KdlEntry {
+            ty: move prop_ty,
+            name: .Some(move ident),
+            value: move val,
+            format: .Some(EntryFormat {
+                value_repr: move raw,
+                after_ty: move after_ty,
+                before_ty_name: move bty,
+                after_ty_name: move aty,
+                leading,
+                after_key: move after_key,
+                after_eq: move after_eq,
+                trailing: "",
+            }),
+            span: Span.new(start, p.pos),
+        }
+    }
+
+    // Rewind whitespace: it was a string argument, not a property
+    p.pos = after_ident
+    let raw_repr: str = match ident.repr {
+        .Some(r) => r.clone(),
+        .None => ident.value.clone(),
+    }
+    KdlEntry {
+        ty: .None,
+        name: .None,
+        value: .String { v: ident.value },
+        format: .Some(EntryFormat {
+            value_repr: move raw_repr,
+            after_ty: "",
+            before_ty_name: "",
+            after_ty_name: "",
+            leading,
+            after_key: "",
+            after_eq: "",
+            trailing: "",
+        }),
+        span: Span.new(start, p.pos),
+    }
+}
+
+priv fn parse_raw_value_v2(mut p: V2Parser, src: str, b: [u8]) -> (KdlValue, str) fails { KdlError } {
+    let start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .UnexpectedEof, Span.empty(p.pos), "expected value", .None)
+    }
+    let c: u8 = b[p.pos]
+    if c == '#' {
+        if looks_like_raw_string_start(b, p.pos) {
+            let s: str = parse_raw_string_v2(mut p, src, b)?
+            return (.String { v: move s }, src[start..p.pos].clone())
+        }
+        let kw: KdlValue = parse_keyword_v2(mut p, b)?
+        return (move kw, src[start..p.pos].clone())
+    }
+    if c == '"' {
+        let s: str = parse_quoted_string_v2(mut p, src, b)?
+        return (.String { v: move s }, src[start..p.pos].clone())
+    }
+    if looks_like_number_start(b, p.pos) {
+        let num: KdlValue = parse_number_v2(mut p, src, b)?
+        return (move num, src[start..p.pos].clone())
+    }
+    let id: KdlIdentifier = parse_bare_ident_v2(mut p, src, b)?
+    (.String { v: id.value }, src[start..p.pos].clone())
+}
+
+// ============================================================================
+// Keywords & Numbers
+// ============================================================================
+
+priv fn match_lit_at(b: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len > b.len { return false }
+    std.bytes.eq(b[pos..pos + lb.len], lb)
+}
+
+priv fn parse_keyword_v2(mut p: V2Parser, b: [u8]) -> KdlValue fails { KdlError } {
+    let start: u64 = p.pos
+    p.pos += 1u64
+    let val: KdlValue = if match_lit_at(b, p.pos, "true") {
+        p.pos += 4u64
+        .Bool { v: true }
+    } else if match_lit_at(b, p.pos, "false") {
+        p.pos += 5u64
+        .Bool { v: false }
+    } else if match_lit_at(b, p.pos, "null") {
+        p.pos += 4u64
+        .Null
+    } else if match_lit_at(b, p.pos, "inf") {
+        p.pos += 3u64
+        .Float { v: std.f64.INFINITY }
+    } else if match_lit_at(b, p.pos, "-inf") {
+        p.pos += 4u64
+        .Float { v: std.f64.NEG_INFINITY }
+    } else if match_lit_at(b, p.pos, "nan") {
+        p.pos += 3u64
+        .Float { v: std.f64.NAN }
+    } else {
+        fail make_error(
+            b,
+            .InvalidKeyword,
+            Span.new(start, p.pos),
+            "unknown KDL v2 keyword",
+            .Some("Valid KDL v2 keywords are `#true`, `#false`, `#null`, `#inf`, `#-inf`, and `#nan`."),
+        )
+    }
+    check_value_terminator_v2(b, p.pos, start)?
+    val
+}
+
+priv fn parse_number_v2(mut p: V2Parser, src: str, b: [u8]) -> KdlValue fails { KdlError } {
+    let start: u64 = p.pos
+    let neg: bool = false
+    if p.pos < b.len && (b[p.pos] == '+' || b[p.pos] == '-') {
+        neg = b[p.pos] == '-'
+        p.pos += 1u64
+    }
+    if p.pos >= b.len || !is_ascii_digit(b[p.pos]) {
+        fail make_error(
+            b,
+            .InvalidNumber,
+            Span.new(start, if p.pos < b.len { p.pos + 1u64 } else { b.len }),
+            "invalid number literal (numbers must start with a digit)",
+            .Some("Leading dots like `.5` are not allowed; write `0.5` instead."),
+        )
+    }
+    // Check base prefix: 0x, 0o, 0b
+    if b[p.pos] == '0' && p.pos + 1u64 < b.len {
+        let pfx: u8 = b[p.pos + 1u64]
+        if pfx == 'x' || pfx == 'X' {
+            p.pos += 2u64
+            return parse_radix_int_v2(mut p, b, start, neg, 16u64)?
+        }
+        if pfx == 'o' || pfx == 'O' {
+            p.pos += 2u64
+            return parse_radix_int_v2(mut p, b, start, neg, 8u64)?
+        }
+        if pfx == 'b' || pfx == 'B' {
+            p.pos += 2u64
+            return parse_radix_int_v2(mut p, b, start, neg, 2u64)?
+        }
+    }
+
+    // Decimal integer or float
+    let int_start: u64 = p.pos
+    let has_underscore: bool = false
+    while p.pos < b.len {
+        let c: u8 = b[p.pos]
+        if is_ascii_digit(c) {
+            p.pos += 1u64
+        } else if c == '_' {
+            has_underscore = true
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    let is_float: bool = false
+    if p.pos < b.len && b[p.pos] == '.' {
+        is_float = true
+        p.pos += 1u64
+        if p.pos >= b.len || !is_ascii_digit(b[p.pos]) {
+            fail make_error(b, .InvalidNumber, Span.new(start, p.pos), "expected digit after `.` in floating-point number", .None)
+        }
+        while p.pos < b.len {
+            let c: u8 = b[p.pos]
+            if is_ascii_digit(c) {
+                p.pos += 1u64
+            } else if c == '_' {
+                has_underscore = true
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if p.pos < b.len && (b[p.pos] == 'e' || b[p.pos] == 'E') {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < b.len && (b[p.pos] == '+' || b[p.pos] == '-') {
+            p.pos += 1u64
+        }
+        if p.pos >= b.len || !is_ascii_digit(b[p.pos]) {
+            fail make_error(b, .InvalidNumber, Span.new(start, p.pos), "expected digit in floating-point exponent", .None)
+        }
+        while p.pos < b.len {
+            let c: u8 = b[p.pos]
+            if is_ascii_digit(c) {
+                p.pos += 1u64
+            } else if c == '_' {
+                has_underscore = true
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    check_value_terminator_v2(b, p.pos, start)?
+
+    if is_float {
+        let fval: f64 = parse_float_slice(src, b, start, p.pos, has_underscore)?
+        return .Float { v: fval }
+    }
+
+    // Decimal Int128
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in int_start..p.pos {
+        let c: u8 = b[i]
+        if c == '_' { continue }
+        let d: u64 = (c - '0').to_u64()
+        let (nh, nl): (u64, u64) = try {
+            u128_mul_add(hi, lo, 10u64, d)?
+        } catch {
+            std.Overflow {} => {
+                fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer literal overflows 128-bit signed range", .None)
+            }
+        }
+        hi = nh
+        lo = nl
+    }
+    let iv: Int128 = try {
+        Int128.from_magnitude(hi, lo, neg)?
+    } catch {
+        std.Overflow {} => {
+            fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer literal overflows 128-bit signed range", .None)
+        }
+    }
+    .Integer { v: iv }
+}
+
+priv fn is_radix_digit(c: u8, radix: u64) -> bool {
+    if radix == 16u64 { is_ascii_hex(c) }
+    else if radix == 8u64 { is_ascii_oct(c) }
+    else { is_ascii_bin(c) }
+}
+
+priv fn parse_radix_int_v2(mut p: V2Parser, b: [u8], start: u64, neg: bool, radix: u64) -> KdlValue fails { KdlError } {
+    if p.pos >= b.len || !is_radix_digit(b[p.pos], radix) {
+        fail make_error(b, .InvalidNumber, Span.new(start, p.pos), "expected digit after radix prefix", .None)
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    while p.pos < b.len {
+        let c: u8 = b[p.pos]
+        if c == '_' {
+            p.pos += 1u64
+            continue
+        }
+        if !is_radix_digit(c, radix) { break }
+        let d: u64 = hex_val(c)
+        let (nh, nl): (u64, u64) = try {
+            u128_mul_add(hi, lo, radix, d)?
+        } catch {
+            std.Overflow {} => {
+                fail make_error(b, .NumberOverflow, Span.new(start, p.pos + 1u64), "integer literal overflows 128-bit signed range", .None)
+            }
+        }
+        hi = nh
+        lo = nl
+        p.pos += 1u64
+    }
+    check_value_terminator_v2(b, p.pos, start)?
+    let iv: Int128 = try {
+        Int128.from_magnitude(hi, lo, neg)?
+    } catch {
+        std.Overflow {} => {
+            fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer literal overflows 128-bit signed range", .None)
+        }
+    }
+    .Integer { v: iv }
+}
+
+pub fn parse_float_slice(src: str, b: [u8], start: u64, end: u64, has_underscore: bool) -> f64 fails { KdlError } {
+    let clean: str = if !has_underscore {
+        src[start..end].clone()
+    } else {
+        let buf: std.text.Builder = std.text.Builder.with_capacity(end - start)
+        for i in start..end {
+            let c: u8 = b[i]
+            if c != '_' && c < 128u8 { buf.push_byte(c) }
+        }
+        buf.finish()
+    }
+    try {
+        std.num.parse_f64(clean)?
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            fail make_error(b, .InvalidNumber, Span.new(start, end), "invalid floating-point literal", .None)
+        }
+    }
+}
+
+// ============================================================================
+// Identifiers & Strings (Bare, Quoted, Multi-line, Raw, Multi-line Raw)
+// ============================================================================
+
+priv fn parse_string_ident_v2(mut p: V2Parser, src: str, b: [u8]) -> KdlIdentifier fails { KdlError } {
+    let start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .UnexpectedEof, Span.empty(p.pos), "expected identifier or string", .None)
+    }
+    let c: u8 = b[p.pos]
+    if c == '"' {
+        let val: str = parse_quoted_string_v2(mut p, src, b)?
+        return KdlIdentifier.with_repr(move val, src[start..p.pos].clone(), Span.new(start, p.pos))
+    }
+    if c == '#' && looks_like_raw_string_start(b, p.pos) {
+        let val: str = parse_raw_string_v2(mut p, src, b)?
+        return KdlIdentifier.with_repr(move val, src[start..p.pos].clone(), Span.new(start, p.pos))
+    }
+    parse_bare_ident_v2(mut p, src, b)?
+}
+
+priv fn parse_bare_ident_v2(mut p: V2Parser, src: str, b: [u8]) -> KdlIdentifier fails { KdlError } {
+    let start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .InvalidIdentifier, Span.empty(p.pos), "expected identifier", .None)
+    }
+    if looks_like_number_start(b, p.pos) {
+        fail make_error(
+            b,
+            .InvalidIdentifier,
+            Span.new(start, p.pos + 1u64),
+            "identifier cannot start with a number",
+            .Some("Wrap identifiers that look like numbers in quotes."),
+        )
+    }
+    let first_step: u64 = match_ident_char_v2(b, p.pos)
+    if first_step == 0u64 {
+        fail make_error(b, .InvalidIdentifier, Span.new(start, p.pos + std.text.scalar_len(b[p.pos])), "invalid identifier character", .None)
+    }
+    p.pos += first_step
+    while p.pos < b.len {
+        let step: u64 = match_ident_char_v2(b, p.pos)
+        if step == 0u64 { break }
+        p.pos += step
+    }
+    check_value_terminator_v2(b, p.pos, start)?
+    let text: view str = src[start..p.pos]
+    if text == "true" || text == "false" || text == "null" || text == "inf" || text == "-inf" || text == "nan" {
+        fail make_error(
+            b,
+            .InvalidIdentifier,
+            Span.new(start, p.pos),
+            "bare keyword is not a valid KDL v2 identifier",
+            .Some("Prefix keywords with `#` (e.g. `#true`) or quote them as strings (e.g. `\"true\"`)."),
+        )
+    }
+    let owned: str = text.to_owned()
+    KdlIdentifier.with_repr(owned.clone(), move owned, Span.new(start, p.pos))
+}
+
+priv fn consume_ws_escape_v2(mut p: V2Parser, b: [u8]) -> bool {
+    let next: u64 = p.pos + 1u64
+    if next >= b.len { return false }
+    let sp0: u64 = match_unicode_space_v2(b, next)
+    let nl0: u64 = if sp0 == 0u64 { match_newline_v2(b, next) } else { 0u64 }
+    if sp0 == 0u64 && nl0 == 0u64 { return false }
+    p.pos = next + sp0 + nl0
+    while p.pos < b.len {
+        let sp: u64 = match_unicode_space_v2(b, p.pos)
+        if sp > 0u64 {
+            p.pos += sp
+            continue
+        }
+        let nl: u64 = match_newline_v2(b, p.pos)
+        if nl > 0u64 {
+            p.pos += nl
+            continue
+        }
+        break
+    }
+    true
+}
+
+priv fn parse_escape_char_v2(mut p: V2Parser, b: [u8], mut out: std.text.Builder) fails { KdlError } {
+    let esc_start: u64 = p.pos
+    p.pos += 1u64
+    if p.pos >= b.len {
+        fail make_error(b, .InvalidEscape, Span.new(esc_start, p.pos), "unterminated escape sequence", .None)
+    }
+    let c: u8 = b[p.pos]
+    if c == 'n' { p.pos += 1u64; out.push_byte('\n'); return }
+    if c == 'r' { p.pos += 1u64; out.push_byte('\r'); return }
+    if c == 't' { p.pos += 1u64; out.push_byte('\t'); return }
+    if c == '\\' { p.pos += 1u64; out.push_byte('\\'); return }
+    if c == '"' { p.pos += 1u64; out.push_byte('"'); return }
+    if c == 'b' { p.pos += 1u64; out.push_byte(0x08u8); return }
+    if c == 'f' { p.pos += 1u64; out.push_byte(0x0Cu8); return }
+    if c == 's' { p.pos += 1u64; out.push_byte(' '); return }
+    if c == 'u' {
+        p.pos += 1u64
+        if p.pos >= b.len || b[p.pos] != '{' {
+            fail make_error(b, .InvalidEscape, Span.new(esc_start, p.pos), "expected `{` after `\\u`", .None)
+        }
+        p.pos += 1u64
+        let hex_start: u64 = p.pos
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        while p.pos < b.len && is_ascii_hex(b[p.pos]) {
+            digits += 1u64
+            if digits > 6u64 {
+                fail make_error(b, .InvalidEscape, Span.new(esc_start, p.pos + 1u64), "unicode escape may have at most 6 hex digits", .None)
+            }
+            val = (val << 4u32) | hex_val(b[p.pos]).to_u32()
+            p.pos += 1u64
+        }
+        if digits == 0u64 || p.pos >= b.len || b[p.pos] != '}' {
+            fail make_error(b, .InvalidEscape, Span.new(esc_start, if p.pos < b.len { p.pos + 1u64 } else { b.len }), "invalid unicode escape `\\u{...}`", .None)
+        }
+        p.pos += 1u64
+        if val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+            fail make_error(b, .InvalidEscape, Span.new(hex_start, p.pos), "unicode escape is not a valid Unicode scalar value", .None)
+        }
+        let _ = out.push_scalar(val)
+        return
+    }
+    fail make_error(
+        b,
+        .InvalidEscape,
+        Span.new(esc_start, p.pos + std.text.scalar_len(c)),
+        "invalid escape sequence in KDL v2 string",
+        .Some("Valid escapes are `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\b`, `\\f`, `\\s`, `\\u{...}`, and `\\<whitespace>`."),
+    )
+}
+
+/// Validates and advances past a non-whitespace escape without allocating output.
+priv fn skip_escape_char_v2(mut p: V2Parser, b: [u8]) fails { KdlError } {
+    let dummy: std.text.Builder = std.text.Builder.new()
+    parse_escape_char_v2(mut p, b, mut dummy)?
+}
+
+priv fn parse_quoted_string_v2(mut p: V2Parser, src: str, b: [u8]) -> str fails { KdlError } {
+    let start: u64 = p.pos
+    // Check triple quotes `"""`
+    if p.pos + 2u64 < b.len && b[p.pos] == '"' && b[p.pos + 1u64] == '"' && b[p.pos + 2u64] == '"' {
+        return parse_multiline_quoted_v2(mut p, src, b, start)?
+    }
+    // Single-line quoted string
+    p.pos += 1u64
+    let out: std.text.Builder = std.text.Builder.new()
+    let run_start: u64 = p.pos
+    while p.pos < b.len {
+        let c: u8 = b[p.pos]
+        if c == '"' {
+            if p.pos > run_start {
+                out.push_str_range(src, run_start, p.pos - run_start)
+            }
+            p.pos += 1u64
+            check_value_terminator_v2(b, p.pos, start)?
+            return out.finish()
+        }
+        if c == '\\' {
+            if p.pos > run_start {
+                out.push_str_range(src, run_start, p.pos - run_start)
+            }
+            if !consume_ws_escape_v2(mut p, b) {
+                parse_escape_char_v2(mut p, b, mut out)?
+            }
+            run_start = p.pos
+            continue
+        }
+        if match_newline_v2(b, p.pos) > 0u64 {
+            fail make_error(
+                b,
+                .InvalidString,
+                Span.new(start, p.pos),
+                "unexpected newline in single-line quoted string",
+                .Some("Use `\"\"\"` followed by a newline for multi-line strings."),
+            )
+        }
+        let step: u64 = if c < 128u8 { 1u64 } else { std.text.scalar_len(c) }
+        p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+    }
+    fail make_error(b, .InvalidString, Span.new(start, b.len), "unterminated quoted string", .None)
+}
+
+priv fn parse_multiline_quoted_v2(mut p: V2Parser, src: str, b: [u8], start: u64) -> str fails { KdlError } {
+    p.pos += 3u64
+    let first_nl: u64 = match_newline_v2(b, p.pos)
+    if first_nl == 0u64 {
+        fail make_error(
+            b,
+            .InvalidString,
+            Span.new(start, p.pos),
+            "multi-line string opening `\"\"\"` must be immediately followed by a newline",
+            .None,
+        )
+    }
+    p.pos += first_nl
+
+    let lines: Vec<MlLine> = Vec.new<MlLine>()
+    let prefix: str = ""
+    let closed: bool = false
+
+    while p.pos < b.len {
+        let line_start: u64 = p.pos
+        let ws_only: bool = true
+        let close_pfx: std.text.Builder = std.text.Builder.new()
+        loop {
+            if p.pos >= b.len {
+                fail make_error(b, .InvalidString, Span.new(start, b.len), "unterminated multi-line string", .None)
+            }
+            // Check unescaped `"""`
+            if p.pos + 2u64 < b.len && b[p.pos] == '"' && b[p.pos + 1u64] == '"' && b[p.pos + 2u64] == '"' {
+                if !ws_only {
+                    fail make_error(
+                        b,
+                        .InvalidMultilineIndent,
+                        Span.new(line_start, p.pos + 3u64),
+                        "closing `\"\"\"` must appear on a line containing only whitespace",
+                        .None,
+                    )
+                }
+                p.pos += 3u64
+                prefix = close_pfx.finish()
+                closed = true
+                break
+            }
+            // Check unescaped newline
+            let nl: u64 = match_newline_v2(b, p.pos)
+            if nl > 0u64 {
+                lines.push(MlLine { raw_start: line_start, raw_end: p.pos, ws_only })
+                p.pos += nl
+                break
+            }
+            // Check literal unicode-space
+            let sp: u64 = match_unicode_space_v2(b, p.pos)
+            if sp > 0u64 {
+                if ws_only {
+                    close_pfx.push_str_range(src, p.pos, sp)
+                }
+                p.pos += sp
+                continue
+            }
+            // Check escape or ws-escape
+            if b[p.pos] == '\\' {
+                if consume_ws_escape_v2(mut p, b) {
+                    continue
+                }
+                skip_escape_char_v2(mut p, b)?
+                ws_only = false
+                continue
+            }
+            // Ordinary non-whitespace character (including single `"` or `""`)
+            ws_only = false
+            let c: u8 = b[p.pos]
+            let step: u64 = if c < 128u8 { 1u64 } else { std.text.scalar_len(c) }
+            p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+        }
+        if closed { break }
+    }
+    if !closed {
+        fail make_error(b, .InvalidString, Span.new(start, b.len), "unterminated multi-line string", .None)
+    }
+    check_value_terminator_v2(b, p.pos, start)?
+
+    let pfx_bytes: [u8] = prefix
+    let plen: u64 = pfx_bytes.len
+    let out: std.text.Builder = std.text.Builder.new()
+    let line_count: u64 = lines.len()
+    for idx in 0u64..line_count {
+        if idx > 0u64 { out.push_byte('\n') }
+        let ln: MlLine = lines[idx]
+        if ln.ws_only { continue }
+        if ln.raw_end - ln.raw_start < plen || !std.bytes.eq(b[ln.raw_start..ln.raw_start + plen], pfx_bytes) {
+            fail make_error(
+                b,
+                .InvalidMultilineIndent,
+                Span.new(ln.raw_start, ln.raw_end),
+                "multi-line string line does not match closing indentation prefix",
+                .Some("Every non-empty line in a multi-line string must begin with the exact literal whitespace preceding the closing `\"\"\"`."),
+            )
+        }
+        // Decode content after stripping prefix
+        let sub: V2Parser = V2Parser { pos: ln.raw_start + plen, depth: 0u64 }
+        let run: u64 = sub.pos
+        while sub.pos < ln.raw_end {
+            if b[sub.pos] == '\\' {
+                if sub.pos > run {
+                    out.push_str_range(src, run, sub.pos - run)
+                }
+                if !consume_ws_escape_v2(mut sub, b) {
+                    parse_escape_char_v2(mut sub, b, mut out)?
+                }
+                run = sub.pos
+            } else {
+                let c: u8 = b[sub.pos]
+                let step: u64 = if c < 128u8 { 1u64 } else { std.text.scalar_len(c) }
+                sub.pos = if sub.pos + step <= ln.raw_end { sub.pos + step } else { ln.raw_end }
+            }
+        }
+        if sub.pos > run {
+            out.push_str_range(src, run, sub.pos - run)
+        }
+    }
+    out.finish()
+}
+
+priv fn match_hashes(b: [u8], pos: u64, count: u64) -> bool {
+    if pos + count > b.len { return false }
+    for i in 0u64..count {
+        if b[pos + i] != '#' { return false }
+    }
+    true
+}
+
+priv fn parse_raw_string_v2(mut p: V2Parser, src: str, b: [u8]) -> str fails { KdlError } {
+    let start: u64 = p.pos
+    let hashes: u64 = 0u64
+    while p.pos < b.len && b[p.pos] == '#' {
+        hashes += 1u64
+        p.pos += 1u64
+    }
+    // Check multi-line raw string `#"""`
+    if p.pos + 2u64 < b.len && b[p.pos] == '"' && b[p.pos + 1u64] == '"' && b[p.pos + 2u64] == '"' {
+        return parse_multiline_raw_v2(mut p, src, b, start, hashes)?
+    }
+    if p.pos >= b.len || b[p.pos] != '"' {
+        fail make_error(b, .InvalidString, Span.new(start, p.pos), "expected `\"` in raw string", .None)
+    }
+    p.pos += 1u64
+    let body_start: u64 = p.pos
+    while p.pos < b.len {
+        if b[p.pos] == '"' && match_hashes(b, p.pos + 1u64, hashes) {
+            let body_end: u64 = p.pos
+            p.pos = p.pos + 1u64 + hashes
+            check_value_terminator_v2(b, p.pos, start)?
+            return src[body_start..body_end].clone()
+        }
+        if match_newline_v2(b, p.pos) > 0u64 {
+            fail make_error(
+                b,
+                .InvalidString,
+                Span.new(start, p.pos),
+                "unexpected newline in single-line raw string",
+                .Some("Use `#\"\"\"` followed by a newline for multi-line raw strings."),
+            )
+        }
+        let c: u8 = b[p.pos]
+        let step: u64 = if c < 128u8 { 1u64 } else { std.text.scalar_len(c) }
+        p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+    }
+    fail make_error(b, .InvalidString, Span.new(start, b.len), "unterminated raw string", .None)
+}
+
+priv fn parse_multiline_raw_v2(mut p: V2Parser, src: str, b: [u8], start: u64, hashes: u64) -> str fails { KdlError } {
+    p.pos += 3u64
+    let first_nl: u64 = match_newline_v2(b, p.pos)
+    if first_nl == 0u64 {
+        fail make_error(
+            b,
+            .InvalidString,
+            Span.new(start, p.pos),
+            "multi-line raw string opening `\"\"\"` must be immediately followed by a newline",
+            .None,
+        )
+    }
+    p.pos += first_nl
+
+    let lines: Vec<MlLine> = Vec.new<MlLine>()
+    let pfx_start: u64 = 0u64
+    let pfx_end: u64 = 0u64
+    let closed: bool = false
+
+    while p.pos < b.len {
+        let line_start: u64 = p.pos
+        let ws_only: bool = true
+        loop {
+            if p.pos >= b.len {
+                fail make_error(b, .InvalidString, Span.new(start, b.len), "unterminated multi-line raw string", .None)
+            }
+            if p.pos + 2u64 < b.len
+                && b[p.pos] == '"'
+                && b[p.pos + 1u64] == '"'
+                && b[p.pos + 2u64] == '"'
+                && match_hashes(b, p.pos + 3u64, hashes)
+            {
+                if !ws_only {
+                    fail make_error(
+                        b,
+                        .InvalidMultilineIndent,
+                        Span.new(line_start, p.pos + 3u64 + hashes),
+                        "closing multi-line raw string delimiter must be on a whitespace-only line",
+                        .None,
+                    )
+                }
+                pfx_start = line_start
+                pfx_end = p.pos
+                p.pos = p.pos + 3u64 + hashes
+                closed = true
+                break
+            }
+            let nl: u64 = match_newline_v2(b, p.pos)
+            if nl > 0u64 {
+                lines.push(MlLine { raw_start: line_start, raw_end: p.pos, ws_only })
+                p.pos += nl
+                break
+            }
+            let sp: u64 = match_unicode_space_v2(b, p.pos)
+            if sp > 0u64 {
+                p.pos += sp
+                continue
+            }
+            ws_only = false
+            let c: u8 = b[p.pos]
+            let step: u64 = if c < 128u8 { 1u64 } else { std.text.scalar_len(c) }
+            p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+        }
+        if closed { break }
+    }
+    if !closed {
+        fail make_error(b, .InvalidString, Span.new(start, b.len), "unterminated multi-line raw string", .None)
+    }
+    check_value_terminator_v2(b, p.pos, start)?
+
+    let plen: u64 = pfx_end - pfx_start
+    let pfx_bytes: [u8] = b[pfx_start..pfx_end]
+    let out: std.text.Builder = std.text.Builder.new()
+    let line_count: u64 = lines.len()
+    for idx in 0u64..line_count {
+        if idx > 0u64 { out.push_byte('\n') }
+        let ln: MlLine = lines[idx]
+        if ln.ws_only { continue }
+        if ln.raw_end - ln.raw_start < plen || !std.bytes.eq(b[ln.raw_start..ln.raw_start + plen], pfx_bytes) {
+            fail make_error(
+                b,
+                .InvalidMultilineIndent,
+                Span.new(ln.raw_start, ln.raw_end),
+                "multi-line raw string line does not match closing indentation prefix",
+                .None,
+            )
+        }
+        out.push_str_range(src, ln.raw_start + plen, ln.raw_end - (ln.raw_start + plen))
+    }
+    out.finish()
+}

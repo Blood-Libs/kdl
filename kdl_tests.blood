@@ -1,0 +1,379 @@
+/// Unit tests for Int128, AST builders & accessors, formatting options, anti-DoS limits,
+/// UTF-8 byte validation, and `std.Tape` fuzzing & roundtrip properties.
+namespace kdl
+
+test "Int128 boundaries, formatting, and overflow checks" {
+    assert INT128_ZERO.to_str() == "0"
+    assert Int128.from_i64(42i64).to_str() == "42"
+    assert Int128.from_i64(-42i64).to_str() == "-42"
+    assert Int128.from_i64(std.i64.MIN).to_str() == "-9223372036854775808"
+    assert Int128.from_i64(std.i64.MAX).to_str() == "9223372036854775807"
+    assert Int128.from_u64(std.u64.MAX).to_str() == "18446744073709551615"
+    assert INT128_MAX.to_str() == "170141183460469231731687303715884105727"
+    assert INT128_MIN.to_str() == "-170141183460469231731687303715884105728"
+
+    // Ordering matches two's-complement signed 128-bit order
+    assert INT128_MIN < Int128.from_i64(-1i64)
+    assert Int128.from_i64(-1i64) < INT128_ZERO
+    assert INT128_ZERO < Int128.from_u64(std.u64.MAX)
+    assert Int128.from_u64(std.u64.MAX) < INT128_MAX
+
+    // Parse exact i128 MIN and MAX via KDL parser
+    let doc: KdlDocument = parse_v2(
+        "bounds 170141183460469231731687303715884105727 -170141183460469231731687303715884105728 0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff\n"
+    )?
+    assert doc.nodes[0u64].arg(0u64) == .Some(.Integer { v: INT128_MAX })
+    assert doc.nodes[0u64].arg(1u64) == .Some(.Integer { v: INT128_MIN })
+    assert doc.nodes[0u64].arg(2u64) == .Some(.Integer { v: INT128_MAX })
+    assert format_canonical(doc) == "bounds 170141183460469231731687303715884105727 -170141183460469231731687303715884105728 170141183460469231731687303715884105727\n"
+
+    // Overflow past i128 MAX or MIN fails cleanly with NumberOverflow
+    let ov1: bool = try {
+        let _ = parse_v2("n 170141183460469231731687303715884105728")?
+        false
+    } catch {
+        err => err.kind == .NumberOverflow
+    }
+    assert ov1
+    let ov2: bool = try {
+        let _ = parse_v2("n -170141183460469231731687303715884105729")?
+        false
+    } catch {
+        err => err.kind == .NumberOverflow
+    }
+    assert ov2
+    let ov3: bool = try {
+        let _ = parse_v2("n 0xABCDEF0123456789abcdef0123456789")?
+        false
+    } catch {
+        err => err.kind == .NumberOverflow
+    }
+    assert ov3
+}
+
+test "AST builders, ergonomic helpers, duplicate props last-wins, and SecureMap" {
+    let doc: KdlDocument = KdlDocument.new()
+    let srv: KdlNode = KdlNode.with_ty("service", "http")
+    srv.push_arg(KdlValue.string("primary"))
+    srv.push_arg(KdlValue.int(8080i64))
+    srv.push_prop("tls", KdlValue.bool(false))
+    srv.push_prop("tls", KdlValue.bool(true))
+    srv.push_prop("timeout", KdlValue.float(2.5))
+
+    let list_node: KdlNode = KdlNode.new("hosts")
+    let h1: KdlNode = KdlNode.new("-")
+    h1.push_arg(KdlValue.string("a.local"))
+    let h2: KdlNode = KdlNode.new("-")
+    h2.push_arg(KdlValue.string("b.local"))
+    list_node.push_child(move h1)
+    list_node.push_child(move h2)
+
+    srv.push_child(move list_node)
+    doc.push(move srv)
+
+    let extra: KdlNode = KdlNode.new("http")
+    extra.push_arg(KdlValue.string("secondary"))
+    doc.push(move extra)
+
+    assert doc.len() == 2u64
+    assert doc.nodes_by_name("http").len() == 2u64
+    assert doc.get_arg("http") == .Some(.String { v: "primary" })
+    assert doc.get_args("http").len() == 2u64
+
+    let .Some(first_http) = doc.get("http") else {
+        std.r#test.fail_msg("missing http node")
+        return
+    }
+    assert first_http.ty_str() == .Some("service")
+    assert first_http.prop("tls") == .Some(.Bool { v: true })
+    assert first_http.props().len() == 2u64
+
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])
+    let pmap: std.SecureMap<str, KdlValue> = first_http.props_map(key)
+    assert pmap.len() == 2u64
+    assert pmap.get_cloned_str("tls") == .Some(.Bool { v: true })
+
+    let .Some(hosts) = first_http.child("hosts") else {
+        std.r#test.fail_msg("missing hosts child")
+        return
+    }
+    let hosts_doc: KdlDocument = KdlDocument.new()
+    hosts_doc.push(move hosts)
+    assert hosts_doc.get_dash_args("hosts").len() == 2u64
+
+    // Roundtrip through format()
+    let rendered: str = format(doc)
+    let reparsed: KdlDocument = parse_v2(rendered)?
+    assert reparsed == doc
+}
+
+test "parse_node, parse_entry, parse_identifier, parse_value, and invalid UTF-8" {
+    let n: KdlNode = parse_node("  (ty)my-node 1 k=\"v\"\n")?
+    assert n.name_str() == "my-node"
+    assert n.ty_str() == .Some("ty")
+
+    let e: KdlEntry = parse_entry("  key=(u8)255  ")?
+    assert e.key() == .Some("key")
+    assert e.ty_name() == .Some("u8")
+    assert e.value == KdlValue.int(255i64)
+
+    let id: KdlIdentifier = parse_identifier("\"quoted\\nident\"")?
+    assert id.value == "quoted\nident"
+
+    assert parse_value("#-inf")? == KdlValue.neg_inf()
+    assert parse_value("#nan")? == KdlValue.nan()
+    assert parse_value("#\"raw\"#")? == KdlValue.string("raw")
+
+    // Invalid UTF-8 bytes fail cleanly with InvalidUtf8
+    let bad_utf8: [u8; 4] = [0x6eu8, 0xFFu8, 0xFEu8, 0x0Au8]
+    let got_utf8_err: bool = try {
+        let _ = parse_bytes(bad_utf8)?
+        false
+    } catch {
+        err => err.kind == .InvalidUtf8
+    }
+    assert got_utf8_err
+}
+
+test "anti-DoS MAX_DEPTH rejects deeply nested child blocks and block comments" {
+    // 130 nested child blocks exceed MAX_DEPTH = 128
+    let b: std.text.Builder = std.text.Builder.with_capacity(600u64)
+    for _ in 0u64..130u64 {
+        b.push_str("a { ")
+    }
+    for _ in 0u64..130u64 {
+        b.push_str("} ")
+    }
+    let deep_nodes: str = b.finish()
+    let rejected_nodes: bool = try {
+        let _ = parse_v2(deep_nodes)?
+        false
+    } catch {
+        err => err.kind == .MaxDepthExceeded
+    }
+    assert rejected_nodes
+
+    // 130 nested block comments exceed MAX_DEPTH = 128
+    let cb: std.text.Builder = std.text.Builder.with_capacity(600u64)
+    for _ in 0u64..130u64 {
+        cb.push_str("/*")
+    }
+    for _ in 0u64..130u64 {
+        cb.push_str("*/")
+    }
+    cb.push_str(" node")
+    let deep_comments: str = cb.finish()
+    let rejected_comments: bool = try {
+        let _ = parse_v2(deep_comments)?
+        false
+    } catch {
+        err => err.kind == .MaxDepthExceeded
+    }
+    assert rejected_comments
+}
+
+test "format_with custom indent and format preservation around comments/types" {
+    let src: str = "( the-type ) the-node-name /* keep */ 0x10 key = #\"raw\"#\n"
+    let doc: KdlDocument = parse_v2(src)?
+    assert to_string(doc) == src
+
+    let custom: str = format_with(
+        parse_v2("a { b { c } }")?,
+        FormatOptions { indent: "  " },
+    )
+    assert custom == "a {\n  b {\n    c\n  }\n}\n"
+}
+
+// ============================================================================
+// std.Tape Fuzzing & Property-Based Roundtrip Verification
+// ============================================================================
+
+priv fn draw_kdl_str(mut t: std.Tape) -> str {
+    let palette: [str; 12] = [
+        "alpha",
+        "with space",
+        "",
+        "true",
+        "123",
+        "a\"b\\c\nd\te",
+        "emoji-\u{1f600}",
+        "ctrl-\u{0}-\u{7f}-\u{2028}",
+        "+.5",
+        "--flag",
+        "#hash",
+        "k/v=1",
+    ]
+    palette[t.pick(palette.len)].clone()
+}
+
+priv fn draw_kdl_value(mut t: std.Tape) -> KdlValue {
+    let kind: u64 = t.pick(7u64)
+    if kind == 0u64 {
+        .String { v: draw_kdl_str(mut t) }
+    } else if kind == 1u64 {
+        let n: i64 = (t.pick(2000u64).to_i64()) - 1000i64
+        KdlValue.int(n)
+    } else if kind == 2u64 {
+        let hi: i64 = if t.pick(2u64) == 0u64 { 0i64 } else { -1i64 }
+        let lo: u64 = t.pick(1000000u64)
+        .Integer { v: Int128.from_parts(hi, lo) }
+    } else if kind == 3u64 {
+        let f_pool: [f64; 7] = [0.0, -1.5, 3.14159, 1e-12, 1e20, std.f64.INFINITY, std.f64.NEG_INFINITY]
+        .Float { v: f_pool[t.pick(f_pool.len)] }
+    } else if kind == 4u64 {
+        .Float { v: std.f64.NAN }
+    } else if kind == 5u64 {
+        .Bool { v: t.pick(2u64) == 1u64 }
+    } else {
+        .Null
+    }
+}
+
+priv fn draw_kdl_doc(mut t: std.Tape, depth: u64) -> KdlDocument {
+    let doc: KdlDocument = KdlDocument.new()
+    let count: u64 = t.pick(if depth == 0u64 { 4u64 } else { 3u64 })
+    for _ in 0u64..count {
+        let node: KdlNode = KdlNode.new(draw_kdl_str(mut t))
+        if t.pick(3u64) == 0u64 {
+            node.set_ty(draw_kdl_str(mut t))
+        }
+        let entries_n: u64 = t.pick(4u64)
+        for _ in 0u64..entries_n {
+            let is_prop: bool = t.pick(2u64) == 1u64
+            let has_ty: bool = t.pick(4u64) == 0u64
+            let val: KdlValue = draw_kdl_value(mut t)
+            let entry: KdlEntry = if is_prop {
+                let k: str = draw_kdl_str(mut t)
+                if has_ty { KdlEntry.typed_prop(k, draw_kdl_str(mut t), move val) }
+                else { KdlEntry.prop(k, move val) }
+            } else {
+                if has_ty { KdlEntry.typed_arg(draw_kdl_str(mut t), move val) }
+                else { KdlEntry.arg(move val) }
+            }
+            node.push_entry(move entry)
+        }
+        if depth < 2u64 && t.pick(3u64) == 0u64 {
+            node.set_children(draw_kdl_doc(mut t, depth + 1u64))
+        }
+        doc.push(move node)
+    }
+    doc
+}
+
+test "tape fuzz: parse_bytes and parse_v1_bytes never trap on arbitrary input" (seed: u64) {
+    let alphabet: [u8; 32] = [
+        'a', '1', '0', ' ', '\t', '\n', '\r', ';',
+        '{', '}', '(', ')', '"', '#', '\\', '/',
+        '-', '*', '=', '.', '+', '_', 'e', 'x',
+        'u', 'r', 't', 0x00u8, 0x7Fu8, 0xC2u8, 0xE2u8, 0xFFu8,
+    ]
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let trials: u64 = 0u64
+    for _ in 0u64..120u64 {
+        let len: u64 = t.pick(48u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _ in 0u64..len {
+            buf.push(alphabet[t.pick(alphabet.len)])
+        }
+        let slice: [u8] = buf.view_of()
+        let _ = try {
+            let doc: KdlDocument = parse_bytes(slice)?
+            let _ = format(doc)
+            let _ = to_string(doc)
+        } catch {
+            err => {
+                let _ = err
+            }
+        }
+        let _ = try {
+            let doc1: KdlDocument = parse_v1_bytes(slice)?
+            let _ = format(doc1)
+        } catch {
+            err => {
+                let _ = err
+            }
+        }
+        trials += 1u64
+    }
+    assert trials == 120u64
+}
+
+test "tape fuzz: parse_query never traps on arbitrary UTF-8 input" (seed: u64) {
+    let chars: [u8; 24] = [
+        'a', 'b', '0', '1', ' ', '>', '+', ',',
+        '(', ')', '[', ']', '=', '!', '<', '^',
+        '$', '*', '"', '#', '\\', '\n', ':', '_',
+    ]
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    let doc: KdlDocument = parse_v2("a {\n    b 1 k=\"v\"\n}\n")?
+    let trials: u64 = 0u64
+    for _ in 0u64..120u64 {
+        let len: u64 = t.pick(32u64)
+        let b: std.text.Builder = std.text.Builder.with_capacity(len)
+        for _ in 0u64..len {
+            let c: u8 = chars[t.pick(chars.len)]
+            if c < 128u8 { b.push_byte(c) }
+        }
+        let qstr: str = b.finish()
+        let _ = try {
+            let _ = doc.query_all(qstr)?
+        } catch {
+            err => {
+                let _ = err
+            }
+        }
+        trials += 1u64
+    }
+    assert trials == 120u64
+}
+
+test "format-preserving edit keeps untouched comments and formatting" {
+    let src: str = "// top comment\nserver host=\"old\" port=8080\n// keep me\nmetrics enabled=#true\n"
+    let doc: KdlDocument = parse_v2(src)?
+    doc.nodes[0u64].set_prop("host", KdlValue.string("new.local"))
+    let out: str = to_string(doc)
+    assert out == "// top comment\nserver host=new.local port=8080\n// keep me\nmetrics enabled=#true\n"
+    let reparsed: KdlDocument = parse_v2(out)?
+    assert reparsed.nodes[0u64].prop("host") == .Some(.String { v: "new.local" })
+    assert reparsed.nodes[0u64].prop("port") == .Some(KdlValue.int(8080i64))
+}
+
+test "error line and column reporting accuracy" {
+    let src: str = "ok 1\nsecond 2\nthird 1.0.0\n"
+    let res: Option<(u64, u64, ErrorKind)> = try {
+        let _ = parse_v2(src)?
+        .None
+    } catch {
+        err => .Some((err.line, err.col, err.kind))
+    }
+    assert res == .Some((3u64, 7u64, .MissingWhitespace))
+}
+
+test "tape property: parse_v2(format(doc)) == doc semantic roundtrip" (seed: u64) {
+    let t: std.Tape = std.tape.fresh_biased(seed)
+    for trial in 0u64..60u64 {
+        let doc: KdlDocument = draw_kdl_doc(mut t, 0u64)
+        let text: str = format(doc)
+        let reparsed: KdlDocument = try {
+            parse_v2(text)?
+        } catch {
+            err => {
+                std.r#test.fail_msg("seed=$seed trial=$trial failed reparse: ${err.display()}\ntext:\n$text")
+                return
+            }
+        }
+        if reparsed != doc {
+            std.r#test.fail_msg("seed=$seed trial=$trial AST mismatch on roundtrip:\ntext:\n$text")
+            return
+        }
+        // Format-preserving roundtrip of the reparsed text must be byte-identical
+        let preserved: str = to_string(reparsed)
+        if preserved != text {
+            std.r#test.fail_msg("seed=$seed trial=$trial preserved output drifted:\ntext:\n$text\npreserved:\n$preserved")
+            return
+        }
+    }
+}

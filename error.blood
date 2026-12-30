@@ -1,0 +1,81 @@
+/// Source spans and structured parse/query errors for KDL.
+namespace kdl
+
+/// Half-open byte offset range `[start, end)` within the input UTF-8 source.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@inline
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+@inline
+pub fn Span.empty(at: u64) -> Span {
+    Span { start: at, end: at }
+}
+
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+@inline
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Classification of KDL parsing and query errors.
+@derive(Copy, Eq, std.Show)
+pub enum ErrorKind {
+    UnexpectedEof,
+    UnexpectedChar,
+    InvalidUtf8,
+    DisallowedCodePoint,
+    InvalidIdentifier,
+    InvalidString,
+    InvalidEscape,
+    InvalidMultilineIndent,
+    InvalidNumber,
+    NumberOverflow,
+    InvalidKeyword,
+    InvalidTypeAnnotation,
+    InvalidSlashdash,
+    DuplicateChildrenBlock,
+    MissingWhitespace,
+    UnclosedComment,
+    UnclosedChildren,
+    MaxDepthExceeded,
+    InvalidQuery,
+    UnsupportedVersion,
+}
+
+/// Structured KDL parse or query error with 1-based line/column and byte span.
+@derive(Eq, std.Show)
+pub struct KdlError {
+    pub kind: ErrorKind,
+    pub span: Span,
+    pub line: u64,
+    pub col: u64,
+    pub message: str,
+    pub help: Option<str>,
+}
+
+pub fn KdlError.display(e: KdlError) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(96u64)
+    b.push_str("kdl error at ")
+    b.push_u64(e.line)
+    b.push_byte(':')
+    b.push_u64(e.col)
+    b.push_str(": ")
+    b.push_str(e.message)
+    if e.help is .Some(h) {
+        b.push_str(" (help: ")
+        b.push_str(h)
+        b.push_byte(')')
+    }
+    b.finish()
+}

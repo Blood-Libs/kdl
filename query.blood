@@ -1,0 +1,898 @@
+/// KQL (KDL Query Language) parser and evaluator supporting CSS-like selectors
+/// (`>`, `>>`, `+`, `++`, `,`, `top()`, `scope()`, `(type)`, `()`, `name`, `[]`,
+/// `[prop]`, `[prop=val]`, `[prop(k)=val]`, `[val(i) op v]`, `[arg(i) op v]`, `[type() op s]`).
+namespace kdl
+
+/// Relationship combinator between two adjacent selector segments.
+@derive(Copy, Eq, std.Show)
+pub enum QueryCombinator {
+    Child,
+    Descendant,
+    Neighbor,
+    Sibling,
+}
+
+/// Comparison operator inside an attribute matcher `[...]`.
+@derive(Copy, Eq, std.Show)
+pub enum AttrOp {
+    Eq,
+    NotEq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
+/// Target accessor of a single matcher predicate.
+@derive(Eq, std.Show)
+pub enum MatcherAccessor {
+    Scope,
+    Top,
+    Node,
+    Annotation,
+    Arg { index: Option<u64> },
+    Prop { key: str },
+}
+
+/// One predicate inside a selector segment.
+@derive(Eq)
+pub struct MatcherPredicate {
+    pub accessor: MatcherAccessor,
+    pub op: AttrOp,
+    pub value: Option<KdlValue>,
+}
+
+/// One segment in a selector chain, with the combinator linking it to the next segment.
+@derive(Eq)
+pub struct QuerySegment {
+    pub combinator: Option<QueryCombinator>,
+    pub predicates: Vec<MatcherPredicate>,
+}
+
+/// One full selector branch (e.g. `a > b[x=1]`).
+@derive(Eq)
+pub struct QuerySelector {
+    pub segments: Vec<QuerySegment>,
+}
+
+/// A compiled KQL query containing one or more comma-separated selectors.
+@derive(Eq)
+pub struct KdlQuery {
+    pub selectors: Vec<QuerySelector>,
+}
+
+@derive(Copy)
+priv struct QParser {
+    priv pos: u64,
+}
+
+/// Parses a KQL query string into a reusable `KdlQuery`.
+pub fn parse_query(input: str) -> KdlQuery fails { KdlError } {
+    let b: [u8] = input
+    let p: QParser = QParser { pos: 0u64 }
+    let selectors: Vec<QuerySelector> = Vec.new<QuerySelector>()
+    loop {
+        q_skip_ws(mut p, b)
+        let sel: QuerySelector = q_parse_selector(mut p, input, b)?
+        selectors.push(move sel)
+        q_skip_ws(mut p, b)
+        if p.pos < b.len && b[p.pos] == ',' {
+            p.pos += 1u64
+            continue
+        }
+        break
+    }
+    if p.pos < b.len {
+        fail make_error(b, .InvalidQuery, Span.new(p.pos, b.len), "unexpected trailing characters in KQL query", .None)
+    }
+    KdlQuery { selectors }
+}
+
+// ============================================================================
+// Query Parser Helpers
+// ============================================================================
+
+priv fn q_skip_ws(mut p: QParser, b: [u8]) {
+    while p.pos < b.len {
+        let sp: u64 = match_unicode_space_v2(b, p.pos)
+        if sp > 0u64 { p.pos += sp; continue }
+        let nl: u64 = match_newline_v2(b, p.pos)
+        if nl > 0u64 { p.pos += nl; continue }
+        break
+    }
+}
+
+priv fn q_is_ident_char(b: [u8], pos: u64) -> u64 {
+    if pos >= b.len { return 0u64 }
+    let c: u8 = b[pos]
+    if c == ',' || c == '>' || c == '+' || c == '!' || c == '<' || c == '^' || c == '$' || c == '*' {
+        return 0u64
+    }
+    match_ident_char_v2(b, pos)
+}
+
+priv fn q_parse_ident(mut p: QParser, src: str, b: [u8]) -> str fails { KdlError } {
+    let start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .InvalidQuery, Span.empty(p.pos), "expected identifier in KQL query", .None)
+    }
+    if b[p.pos] == '"' {
+        return q_parse_quoted(mut p, src, b)?
+    }
+    if b[p.pos] == '#' && looks_like_raw_string_start(b, p.pos) {
+        let vp: V2Parser = V2Parser { pos: p.pos, depth: 0u64 }
+        let s: str = parse_raw_string_v2(mut vp, src, b)?
+        p.pos = vp.pos
+        return s
+    }
+    if looks_like_number_start(b, p.pos) {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos + 1u64), "identifier cannot start with a digit", .None)
+    }
+    let first: u64 = q_is_ident_char(b, p.pos)
+    if first == 0u64 {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos + std.text.scalar_len(b[p.pos])), "expected valid identifier", .None)
+    }
+    p.pos += first
+    while p.pos < b.len {
+        let step: u64 = q_is_ident_char(b, p.pos)
+        if step == 0u64 { break }
+        p.pos += step
+    }
+    let text: view str = src[start..p.pos]
+    if text == "true" || text == "false" || text == "null" {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "reserved keyword cannot be used as bare identifier in query", .None)
+    }
+    text.to_owned()
+}
+
+priv fn q_parse_quoted(mut p: QParser, src: str, b: [u8]) -> str fails { KdlError } {
+    let start: u64 = p.pos
+    p.pos += 1u64
+    let out: std.text.Builder = std.text.Builder.new()
+    let run: u64 = p.pos
+    while p.pos < b.len {
+        let c: u8 = b[p.pos]
+        if c == '"' {
+            if p.pos > run { out.push_str_range(src, run, p.pos - run) }
+            p.pos += 1u64
+            return out.finish()
+        }
+        if c == '\\' {
+            if p.pos > run { out.push_str_range(src, run, p.pos - run) }
+            let vp: V2Parser = V2Parser { pos: p.pos, depth: 0u64 }
+            if !consume_ws_escape_v2(mut vp, b) {
+                parse_escape_char_v2(mut vp, b, mut out)?
+            }
+            p.pos = vp.pos
+            run = p.pos
+            continue
+        }
+        let step: u64 = if c < 128u8 { 1u64 } else { std.text.scalar_len(c) }
+        p.pos = if p.pos + step <= b.len { p.pos + step } else { b.len }
+    }
+    fail make_error(b, .InvalidQuery, Span.new(start, b.len), "unterminated string in KQL query", .None)
+}
+
+priv fn q_parse_selector(mut p: QParser, src: str, b: [u8]) -> QuerySelector fails { KdlError } {
+    let segments: Vec<QuerySegment> = Vec.new<QuerySegment>()
+    let is_first: bool = true
+    loop {
+        q_skip_ws(mut p, b)
+        let preds: Vec<MatcherPredicate> = q_parse_node_matchers(mut p, src, b, is_first)?
+        q_skip_ws(mut p, b)
+        let comb: Option<QueryCombinator> = q_try_combinator(mut p, b)
+        let is_last: bool = comb.is_none()
+        segments.push(QuerySegment { combinator: comb, predicates: move preds })
+        if is_last { break }
+        is_first = false
+    }
+    QuerySelector { segments }
+}
+
+priv fn q_try_combinator(mut p: QParser, b: [u8]) -> Option<QueryCombinator> {
+    if p.pos >= b.len { return .None }
+    if b[p.pos] == '>' {
+        if p.pos + 1u64 < b.len && b[p.pos + 1u64] == '>' {
+            p.pos += 2u64
+            return .Some(.Descendant)
+        }
+        p.pos += 1u64
+        return .Some(.Child)
+    }
+    if b[p.pos] == '+' {
+        if p.pos + 1u64 < b.len && b[p.pos + 1u64] == '+' {
+            p.pos += 2u64
+            return .Some(.Sibling)
+        }
+        p.pos += 1u64
+        return .Some(.Neighbor)
+    }
+    .None
+}
+
+priv fn q_try_scope_or_top(mut p: QParser, b: [u8]) -> Option<MatcherAccessor> fails { KdlError } {
+    let start: u64 = p.pos
+    let is_scope: bool = match_lit_at(b, p.pos, "scope")
+    let is_top: bool = !is_scope && match_lit_at(b, p.pos, "top")
+    if !is_scope && !is_top { return .None }
+    let kw_len: u64 = if is_scope { 5u64 } else { 3u64 }
+    let after: u64 = p.pos + kw_len
+    let tmp: QParser = QParser { pos: after }
+    q_skip_ws(mut tmp, b)
+    if tmp.pos >= b.len || b[tmp.pos] != '(' {
+        return .None
+    }
+    p.pos = tmp.pos + 1u64
+    q_skip_ws(mut p, b)
+    if p.pos >= b.len || b[p.pos] != ')' {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected `)` to close scope()/top()", .None)
+    }
+    p.pos += 1u64
+    if is_scope { .Some(.Scope) } else { .Some(.Top) }
+}
+
+priv fn q_parse_annotation_matcher(mut p: QParser, src: str, b: [u8]) -> MatcherPredicate fails { KdlError } {
+    let start: u64 = p.pos
+    p.pos += 1u64 // skip '('
+    q_skip_ws(mut p, b)
+    let val: Option<KdlValue> = if p.pos < b.len && b[p.pos] != ')' {
+        let name: str = q_parse_ident(mut p, src, b)?
+        .Some(.String { v: move name })
+    } else {
+        .None
+    }
+    q_skip_ws(mut p, b)
+    if p.pos >= b.len || b[p.pos] != ')' {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected closing `)` for type annotation matcher", .None)
+    }
+    p.pos += 1u64
+    MatcherPredicate { accessor: .Annotation, op: .Eq, value: move val }
+}
+
+priv fn q_parse_node_matchers(mut p: QParser, src: str, b: [u8], is_first: bool) -> Vec<MatcherPredicate> fails { KdlError } {
+    let preds: Vec<MatcherPredicate> = Vec.new<MatcherPredicate>()
+    let start: u64 = p.pos
+
+    // Check `scope()` / `top()`
+    if q_try_scope_or_top(mut p, b)? is .Some(xsr) {
+        if !is_first {
+            fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "`scope()` / `top()` may only appear as the first item in a selector", .None)
+        }
+        preds.push(MatcherPredicate { accessor: move xsr, op: .Eq, value: .None })
+        return preds
+    }
+
+    // Optional single `(type)` or `()`
+    if p.pos < b.len && b[p.pos] == '(' {
+        preds.push(q_parse_annotation_matcher(mut p, src, b)?)
+        if p.pos < b.len && b[p.pos] == '(' {
+            fail make_error(b, .InvalidQuery, Span.new(p.pos, p.pos + 1u64), "only one type annotation is permitted per selector segment", .None)
+        }
+    }
+
+    // Optional node name identifier
+    if p.pos < b.len && b[p.pos] != '[' && b[p.pos] != '(' && b[p.pos] != ')' && b[p.pos] != ']' && b[p.pos] != ',' && b[p.pos] != '>' && b[p.pos] != '+' {
+        let save: u64 = p.pos
+        let maybe_name: Option<str> = try {
+            .Some(q_parse_ident(mut p, src, b)?)
+        } catch {
+            err => {
+                let _ = err
+                p.pos = save
+                .None
+            }
+        }
+        if move maybe_name is .Some(n) {
+            preds.push(MatcherPredicate {
+                accessor: .Node,
+                op: .Eq,
+                value: .Some(.String { v: move n }),
+            })
+        }
+    }
+
+    // Reject type annotation after node name
+    if p.pos < b.len && b[p.pos] == '(' {
+        fail make_error(b, .InvalidQuery, Span.new(p.pos, p.pos + 1u64), "type annotation must precede the node name", .None)
+    }
+
+    // Zero or more `[...]` attribute matchers
+    while p.pos < b.len && b[p.pos] == '[' {
+        preds.push(q_parse_attr_matcher(mut p, src, b)?)
+    }
+
+    if preds.is_empty() {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected a valid node matcher", .None)
+    }
+
+    // Reject trailing type annotation or trailing node name after `[...]`
+    if p.pos < b.len && b[p.pos] == '(' {
+        fail make_error(b, .InvalidQuery, Span.new(p.pos, p.pos + 1u64), "type annotation must precede attribute matchers", .None)
+    }
+    if p.pos < b.len && (b[p.pos] == '"' || q_is_ident_char(b, p.pos) > 0u64) {
+        fail make_error(b, .InvalidQuery, Span.new(p.pos, p.pos + 1u64), "node name must precede attribute matchers", .None)
+    }
+
+    preds
+}
+
+priv fn q_parse_attr_matcher(mut p: QParser, src: str, b: [u8]) -> MatcherPredicate fails { KdlError } {
+    let start: u64 = p.pos
+    p.pos += 1u64 // skip '['
+    q_skip_ws(mut p, b)
+    if p.pos < b.len && b[p.pos] == ']' {
+        p.pos += 1u64
+        return MatcherPredicate { accessor: .Node, op: .Eq, value: .None }
+    }
+    let acc: MatcherAccessor = q_parse_accessor(mut p, src, b)?
+    q_skip_ws(mut p, b)
+    let maybe_op: Option<AttrOp> = q_try_attr_op(mut p, b)
+    let result: MatcherPredicate = if maybe_op is .Some(op) {
+        q_skip_ws(mut p, b)
+        let val_start: u64 = p.pos
+        let val: KdlValue = q_parse_value(mut p, src, b)?
+        if (op is .StartsWith | .EndsWith | .Contains) && !val.is_string() {
+            fail make_error(b, .InvalidQuery, Span.new(val_start, p.pos), "string operator (`^=`, `$=`, `*=`) requires a string value", .None)
+        }
+        MatcherPredicate { accessor: move acc, op, value: .Some(move val) }
+    } else {
+        MatcherPredicate { accessor: move acc, op: .Eq, value: .None }
+    }
+    q_skip_ws(mut p, b)
+    if p.pos >= b.len || b[p.pos] != ']' {
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected closing `]` for attribute matcher", .None)
+    }
+    p.pos += 1u64
+    result
+}
+
+priv fn q_parse_accessor(mut p: QParser, src: str, b: [u8]) -> MatcherAccessor fails { KdlError } {
+    let start: u64 = p.pos
+    let name: str = q_parse_ident(mut p, src, b)?
+    let after_name: u64 = p.pos
+    q_skip_ws(mut p, b)
+    if p.pos < b.len && b[p.pos] == '(' {
+        p.pos += 1u64
+        q_skip_ws(mut p, b)
+        if name == "scope" || name == "top" {
+            fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "`scope()` / `top()` is only allowed at the top level of a selector", .None)
+        }
+        if name == "type" {
+            if p.pos >= b.len || b[p.pos] != ')' {
+                fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "`type()` accessor takes no arguments", .None)
+            }
+            p.pos += 1u64
+            return .Annotation
+        }
+        if name == "arg" || name == "val" {
+            let idx: Option<u64> = if p.pos < b.len && b[p.pos] != ')' {
+                let v: KdlValue = q_parse_value(mut p, src, b)?
+                let .Some(u) = v.as_u64() else {
+                    fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "`arg()` / `val()` index must be a non-negative integer", .None)
+                }
+                .Some(u)
+            } else {
+                .None
+            }
+            q_skip_ws(mut p, b)
+            if p.pos >= b.len || b[p.pos] != ')' {
+                fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected `)` in `arg()` / `val()` accessor", .None)
+            }
+            p.pos += 1u64
+            return .Arg { index: idx }
+        }
+        if name == "prop" {
+            let key: str = q_parse_ident(mut p, src, b)?
+            q_skip_ws(mut p, b)
+            if p.pos >= b.len || b[p.pos] != ')' {
+                fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected `)` in `prop()` accessor", .None)
+            }
+            p.pos += 1u64
+            return .Prop { key: move key }
+        }
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "unknown attribute accessor function (expected `type()`, `arg()`, `val()`, or `prop()`)", .None)
+    }
+    p.pos = after_name
+    .Prop { key: move name }
+}
+
+priv fn q_try_attr_op(mut p: QParser, b: [u8]) -> Option<AttrOp> {
+    if p.pos >= b.len { return .None }
+    let c0: u8 = b[p.pos]
+    if p.pos + 1u64 < b.len {
+        let c1: u8 = b[p.pos + 1u64]
+        if c0 == '!' && c1 == '=' { p.pos += 2u64; return .Some(.NotEq) }
+        if c0 == '>' && c1 == '=' { p.pos += 2u64; return .Some(.Gte) }
+        if c0 == '<' && c1 == '=' { p.pos += 2u64; return .Some(.Lte) }
+        if c0 == '^' && c1 == '=' { p.pos += 2u64; return .Some(.StartsWith) }
+        if c0 == '$' && c1 == '=' { p.pos += 2u64; return .Some(.EndsWith) }
+        if c0 == '*' && c1 == '=' { p.pos += 2u64; return .Some(.Contains) }
+    }
+    if c0 == '=' { p.pos += 1u64; return .Some(.Eq) }
+    if c0 == '>' { p.pos += 1u64; return .Some(.Gt) }
+    if c0 == '<' { p.pos += 1u64; return .Some(.Lt) }
+    .None
+}
+
+priv fn q_parse_value(mut p: QParser, src: str, b: [u8]) -> KdlValue fails { KdlError } {
+    let start: u64 = p.pos
+    if p.pos >= b.len {
+        fail make_error(b, .InvalidQuery, Span.empty(p.pos), "expected value in query attribute matcher", .None)
+    }
+    let c: u8 = b[p.pos]
+    if c == '"' {
+        let s: str = q_parse_quoted(mut p, src, b)?
+        return .String { v: move s }
+    }
+    if c == '#' {
+        if looks_like_raw_string_start(b, p.pos) {
+            let vp: V2Parser = V2Parser { pos: p.pos, depth: 0u64 }
+            let s: str = parse_raw_string_v2(mut vp, src, b)?
+            p.pos = vp.pos
+            return .String { v: move s }
+        }
+        p.pos += 1u64
+        if match_lit_at(b, p.pos, "true") { p.pos += 4u64; return .Bool { v: true } }
+        if match_lit_at(b, p.pos, "false") { p.pos += 5u64; return .Bool { v: false } }
+        if match_lit_at(b, p.pos, "null") { p.pos += 4u64; return .Null }
+        if match_lit_at(b, p.pos, "inf") { p.pos += 3u64; return .Float { v: std.f64.INFINITY } }
+        if match_lit_at(b, p.pos, "-inf") { p.pos += 4u64; return .Float { v: std.f64.NEG_INFINITY } }
+        if match_lit_at(b, p.pos, "nan") { p.pos += 3u64; return .Float { v: std.f64.NAN } }
+        fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "unknown keyword in query", .None)
+    }
+    if match_lit_at(b, p.pos, "true") && q_value_boundary(b, p.pos + 4u64) {
+        p.pos += 4u64
+        return .Bool { v: true }
+    }
+    if match_lit_at(b, p.pos, "false") && q_value_boundary(b, p.pos + 5u64) {
+        p.pos += 5u64
+        return .Bool { v: false }
+    }
+    if match_lit_at(b, p.pos, "null") && q_value_boundary(b, p.pos + 4u64) {
+        p.pos += 4u64
+        return .Null
+    }
+    if is_ascii_digit(c) || ((c == '+' || c == '-') && p.pos + 1u64 < b.len && is_ascii_digit(b[p.pos + 1u64])) {
+        return q_parse_number(mut p, src, b)?
+    }
+    fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "expected valid KDL value in query attribute matcher", .None)
+}
+
+priv fn q_value_boundary(b: [u8], pos: u64) -> bool {
+    if pos >= b.len { return true }
+    let c: u8 = b[pos]
+    c == ']' || c == ')' || match_unicode_space_v2(b, pos) > 0u64 || match_newline_v2(b, pos) > 0u64
+}
+
+priv fn q_parse_number(mut p: QParser, src: str, b: [u8]) -> KdlValue fails { KdlError } {
+    let start: u64 = p.pos
+    let neg: bool = false
+    if p.pos < b.len && (b[p.pos] == '+' || b[p.pos] == '-') {
+        neg = b[p.pos] == '-'
+        p.pos += 1u64
+    }
+    if b[p.pos] == '0' && p.pos + 1u64 < b.len {
+        let pfx: u8 = b[p.pos + 1u64]
+        let radix: u64 = if pfx == 'x' || pfx == 'X' { 16u64 }
+            else if pfx == 'o' || pfx == 'O' { 8u64 }
+            else if pfx == 'b' || pfx == 'B' { 2u64 }
+            else { 0u64 }
+        if radix > 0u64 {
+            p.pos += 2u64
+            if p.pos >= b.len || !is_radix_digit(b[p.pos], radix) {
+                fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "invalid radix integer in query", .None)
+            }
+            let hi: u64 = 0u64
+            let lo: u64 = 0u64
+            while p.pos < b.len {
+                let ch: u8 = b[p.pos]
+                if ch == '_' { p.pos += 1u64; continue }
+                if !is_radix_digit(ch, radix) { break }
+                let (nh, nl): (u64, u64) = try { u128_mul_add(hi, lo, radix, hex_val(ch))? } catch {
+                    std.Overflow {} => fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer overflow in query", .None)
+                }
+                hi = nh; lo = nl; p.pos += 1u64
+            }
+            let iv: Int128 = try { Int128.from_magnitude(hi, lo, neg)? } catch {
+                std.Overflow {} => fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer overflow in query", .None)
+            }
+            return .Integer { v: iv }
+        }
+    }
+    let int_start: u64 = p.pos
+    let has_us: bool = false
+    while p.pos < b.len && (is_ascii_digit(b[p.pos]) || b[p.pos] == '_') {
+        if b[p.pos] == '_' { has_us = true }
+        p.pos += 1u64
+    }
+    let is_float: bool = false
+    if p.pos < b.len && b[p.pos] == '.' {
+        is_float = true
+        p.pos += 1u64
+        if p.pos >= b.len || !is_ascii_digit(b[p.pos]) {
+            fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "invalid float in query", .None)
+        }
+        while p.pos < b.len && (is_ascii_digit(b[p.pos]) || b[p.pos] == '_') {
+            if b[p.pos] == '_' { has_us = true }
+            p.pos += 1u64
+        }
+    }
+    if p.pos < b.len && (b[p.pos] == 'e' || b[p.pos] == 'E') {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < b.len && (b[p.pos] == '+' || b[p.pos] == '-') { p.pos += 1u64 }
+        if p.pos >= b.len || !is_ascii_digit(b[p.pos]) {
+            fail make_error(b, .InvalidQuery, Span.new(start, p.pos), "invalid float exponent in query", .None)
+        }
+        while p.pos < b.len && (is_ascii_digit(b[p.pos]) || b[p.pos] == '_') {
+            if b[p.pos] == '_' { has_us = true }
+            p.pos += 1u64
+        }
+    }
+    if is_float {
+        let fv: f64 = parse_float_slice(src, b, start, p.pos, has_us)?
+        return .Float { v: fv }
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in int_start..p.pos {
+        let ch: u8 = b[i]
+        if ch == '_' { continue }
+        let (nh, nl): (u64, u64) = try { u128_mul_add(hi, lo, 10u64, (ch - '0').to_u64())? } catch {
+            std.Overflow {} => fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer overflow in query", .None)
+        }
+        hi = nh; lo = nl
+    }
+    let iv: Int128 = try { Int128.from_magnitude(hi, lo, neg)? } catch {
+        std.Overflow {} => fail make_error(b, .NumberOverflow, Span.new(start, p.pos), "integer overflow in query", .None)
+    }
+    .Integer { v: iv }
+}
+
+// ============================================================================
+// Query Evaluation (Zero-RC path-indexed traversal with exact backtracking)
+// ============================================================================
+
+priv fn str_op_match(lhs: str, op: AttrOp, rhs: str) -> bool {
+    match op {
+        .Eq => lhs == rhs,
+        .NotEq => lhs != rhs,
+        .Gt => std.Ord.cmp(lhs, rhs) is .Greater,
+        .Gte => !(std.Ord.cmp(lhs, rhs) is .Less),
+        .Lt => std.Ord.cmp(lhs, rhs) is .Less,
+        .Lte => !(std.Ord.cmp(lhs, rhs) is .Greater),
+        .StartsWith => lhs.starts_with(rhs),
+        .EndsWith => lhs.ends_with(rhs),
+        .Contains => lhs.contains(rhs),
+    }
+}
+
+priv fn val_op_match(lhs: KdlValue, op: AttrOp, rhs: KdlValue) -> bool {
+    match op {
+        .Eq => lhs == rhs,
+        .NotEq => lhs != rhs,
+        .Gt => std.Ord.cmp(lhs, rhs) is .Greater,
+        .Gte => !(std.Ord.cmp(lhs, rhs) is .Less),
+        .Lt => std.Ord.cmp(lhs, rhs) is .Less,
+        .Lte => !(std.Ord.cmp(lhs, rhs) is .Greater),
+        .StartsWith => {
+            if (lhs is .String { v: ls }) && (rhs is .String { v: rs }) { ls.starts_with(rs) } else { false }
+        },
+        .EndsWith => {
+            if (lhs is .String { v: ls }) && (rhs is .String { v: rs }) { ls.ends_with(rs) } else { false }
+        },
+        .Contains => {
+            if (lhs is .String { v: ls }) && (rhs is .String { v: rs }) { ls.contains(rs) } else { false }
+        },
+    }
+}
+
+priv fn predicate_matches(pred: MatcherPredicate, node: KdlNode) -> bool {
+    match pred.accessor {
+        .Scope | .Top => false,
+        .Node => {
+            match pred.value {
+                .None => true,
+                .Some(.String { v: target }) => str_op_match(node.name.value, pred.op, target),
+                .Some(_) => false,
+            }
+        },
+        .Annotation => {
+            match pred.value {
+                .None => node.ty.is_some(),
+                .Some(.String { v: target }) => {
+                    if node.ty is .Some(t) { str_op_match(t.value, pred.op, target) }
+                    else { pred.op is .NotEq }
+                },
+                .Some(_) => false,
+            }
+        },
+        .Arg { index } => {
+            let idx: u64 = index ?? 0u64
+            let found: Option<view KdlValue> = node.arg(idx)
+            match pred.value {
+                .None => found.is_some(),
+                .Some(rhs) => {
+                    if found is .Some(lhs) { val_op_match(lhs.to_owned(), pred.op, rhs) }
+                    else { pred.op is .NotEq }
+                },
+            }
+        },
+        .Prop { key } => {
+            let found: Option<view KdlValue> = node.prop(key)
+            match pred.value {
+                .None => found.is_some(),
+                .Some(rhs) => {
+                    if found is .Some(lhs) { val_op_match(lhs.to_owned(), pred.op, rhs) }
+                    else { pred.op is .NotEq }
+                },
+            }
+        },
+    }
+}
+
+priv fn segment_is_root_scope(seg: QuerySegment) -> bool {
+    seg.predicates.len() == 1u64 && (seg.predicates[0u64].accessor is .Scope | .Top)
+}
+
+priv fn segment_matches_node(seg: QuerySegment, node: KdlNode) -> bool {
+    for i in 0u64..seg.predicates.len() {
+        if !predicate_matches(seg.predicates[i], node) { return false }
+    }
+    true
+}
+
+priv fn resolve_doc_node(doc: KdlDocument, path: [u64], depth: u64) -> Option<KdlNode> {
+    if depth == 0u64 || depth > path.len { return .None }
+    let idx0: u64 = path[0u64]
+    if idx0 >= doc.nodes.len() { return .None }
+    let cur: KdlNode = doc.nodes[idx0].clone()
+    for d in 1u64..depth {
+        let next_idx: u64 = path[d]
+        let .Some(cdoc) = cur.children else { return .None }
+        if next_idx >= cdoc.nodes.len() { return .None }
+        cur = cdoc.nodes[next_idx].clone()
+    }
+    .Some(move cur)
+}
+
+priv fn resolve_scoped_node(scope: KdlNode, path: [u64], depth: u64) -> Option<KdlNode> {
+    if depth == 0u64 { return .Some(scope.clone()) }
+    let .Some(cdoc) = scope.children else { return .None }
+    resolve_doc_node(cdoc, path, depth)
+}
+
+priv fn match_selector_doc(doc: KdlDocument, segs: Vec<QuerySegment>, seg_idx: u64, path: [u64], depth: u64) -> bool {
+    let seg: QuerySegment = segs[seg_idx].clone()
+    if segment_is_root_scope(seg) {
+        return depth == 0u64 && seg_idx == 0u64
+    }
+    if depth == 0u64 { return false }
+    let .Some(node) = resolve_doc_node(doc, path, depth) else { return false }
+    if !segment_matches_node(seg, node) { return false }
+    if seg_idx == 0u64 { return true }
+
+    let prev_idx: u64 = seg_idx - 1u64
+    let .Some(comb) = segs[prev_idx].combinator else { return false }
+    match comb {
+        .Child => {
+            match_selector_doc(doc, segs, prev_idx, path, depth - 1u64)
+        },
+        .Descendant => {
+            let d: u64 = depth
+            while d > 0u64 {
+                d -= 1u64
+                if match_selector_doc(doc, segs, prev_idx, path, d) { return true }
+            }
+            false
+        },
+        .Neighbor => {
+            let sib: u64 = path[depth - 1u64]
+            if sib == 0u64 { return false }
+            let mod_path: Vec<u64> = Vec.with_capacity<u64>(depth)
+            for k in 0u64..(depth - 1u64) { mod_path.push(path[k]) }
+            mod_path.push(sib - 1u64)
+            match_selector_doc(doc, segs, prev_idx, mod_path.view_of(), depth)
+        },
+        .Sibling => {
+            let sib: u64 = path[depth - 1u64]
+            if sib == 0u64 { return false }
+            let mod_path: Vec<u64> = Vec.with_capacity<u64>(depth)
+            for k in 0u64..(depth - 1u64) { mod_path.push(path[k]) }
+            mod_path.push(0u64)
+            let s: u64 = sib
+            while s > 0u64 {
+                s -= 1u64
+                mod_path[depth - 1u64] = s
+                if match_selector_doc(doc, segs, prev_idx, mod_path.view_of(), depth) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn match_selector_scoped(scope: KdlNode, segs: Vec<QuerySegment>, seg_idx: u64, path: [u64], depth: u64) -> bool {
+    let seg: QuerySegment = segs[seg_idx].clone()
+    if segment_is_root_scope(seg) {
+        return depth == 0u64 && seg_idx == 0u64
+    }
+    // In node-scoped mode, the scope node itself (depth 0) only matches `scope()`
+    if depth == 0u64 { return false }
+    let .Some(node) = resolve_scoped_node(scope, path, depth) else { return false }
+    if !segment_matches_node(seg, node) { return false }
+    if seg_idx == 0u64 { return true }
+
+    let prev_idx: u64 = seg_idx - 1u64
+    let .Some(comb) = segs[prev_idx].combinator else { return false }
+    match comb {
+        .Child => {
+            match_selector_scoped(scope, segs, prev_idx, path, depth - 1u64)
+        },
+        .Descendant => {
+            let d: u64 = depth
+            while d > 0u64 {
+                d -= 1u64
+                if match_selector_scoped(scope, segs, prev_idx, path, d) { return true }
+            }
+            false
+        },
+        .Neighbor => {
+            let sib: u64 = path[depth - 1u64]
+            if sib == 0u64 { return false }
+            let mod_path: Vec<u64> = Vec.with_capacity<u64>(depth)
+            for k in 0u64..(depth - 1u64) { mod_path.push(path[k]) }
+            mod_path.push(sib - 1u64)
+            match_selector_scoped(scope, segs, prev_idx, mod_path.view_of(), depth)
+        },
+        .Sibling => {
+            let sib: u64 = path[depth - 1u64]
+            if sib == 0u64 { return false }
+            let mod_path: Vec<u64> = Vec.with_capacity<u64>(depth)
+            for k in 0u64..(depth - 1u64) { mod_path.push(path[k]) }
+            mod_path.push(0u64)
+            let s: u64 = sib
+            while s > 0u64 {
+                s -= 1u64
+                mod_path[depth - 1u64] = s
+                if match_selector_scoped(scope, segs, prev_idx, mod_path.view_of(), depth) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn walk_doc_query(doc: KdlDocument, cur_doc: KdlDocument, q: KdlQuery, mut path: Vec<u64>, mut out: Vec<KdlNode>) {
+    let n: u64 = cur_doc.nodes.len()
+    for i in 0u64..n {
+        path.push(i)
+        let depth: u64 = path.len()
+        let matched: bool = for s_idx in 0u64..q.selectors.len() {
+            let slen: u64 = q.selectors[s_idx].segments.len()
+            if slen > 0u64 && match_selector_doc(doc, q.selectors[s_idx].segments, slen - 1u64, path.view_of(), depth) {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            out.push(cur_doc.nodes[i].clone())
+        }
+        if cur_doc.nodes[i].children is .Some(cdoc) {
+            walk_doc_query(doc, cdoc, q, mut path, mut out)
+        }
+        let _ = path.pop() catch {
+            NotFound {} => 0u64
+        }
+    }
+}
+
+priv fn walk_scoped_query(scope: KdlNode, cur_doc: KdlDocument, q: KdlQuery, mut path: Vec<u64>, mut out: Vec<KdlNode>) {
+    let n: u64 = cur_doc.nodes.len()
+    for i in 0u64..n {
+        path.push(i)
+        let depth: u64 = path.len()
+        let matched: bool = for s_idx in 0u64..q.selectors.len() {
+            let slen: u64 = q.selectors[s_idx].segments.len()
+            if slen > 0u64 && match_selector_scoped(scope, q.selectors[s_idx].segments, slen - 1u64, path.view_of(), depth) {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            out.push(cur_doc.nodes[i].clone())
+        }
+        if cur_doc.nodes[i].children is .Some(cdoc) {
+            walk_scoped_query(scope, cdoc, q, mut path, mut out)
+        }
+        let _ = path.pop() catch {
+            NotFound {} => 0u64
+        }
+    }
+}
+
+// ============================================================================
+// Public Query API on KdlDocument & KdlNode
+// ============================================================================
+
+/// Returns all nodes in `doc` matching compiled `query` in pre-order document order.
+pub fn KdlDocument.query_all_compiled(doc: KdlDocument, query: KdlQuery) -> Vec<KdlNode> {
+    let out: Vec<KdlNode> = Vec.new<KdlNode>()
+    let path: Vec<u64> = Vec.new<u64>()
+    walk_doc_query(doc, doc, query, mut path, mut out)
+    out
+}
+
+/// Returns the first node in `doc` matching compiled `query`, if any.
+pub fn KdlDocument.query_compiled(doc: KdlDocument, query: KdlQuery) -> Option<KdlNode> {
+    let all: Vec<KdlNode> = doc.query_all_compiled(query)
+    if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
+}
+
+/// Parses `q` and returns all matching nodes in `doc`.
+pub fn KdlDocument.query_all(doc: KdlDocument, q: str) -> Vec<KdlNode> fails { KdlError } {
+    let compiled: KdlQuery = parse_query(q)?
+    doc.query_all_compiled(compiled)
+}
+
+/// Parses `q` and returns the first matching node in `doc`, if any.
+pub fn KdlDocument.query(doc: KdlDocument, q: str) -> Option<KdlNode> fails { KdlError } {
+    let compiled: KdlQuery = parse_query(q)?
+    doc.query_compiled(compiled)
+}
+
+/// Queries `doc` for the first matching node and returns its positional argument at `index`.
+pub fn KdlDocument.query_get_arg(doc: KdlDocument, q: str, index: u64) -> Option<KdlValue> fails { KdlError } {
+    let .Some(node) = doc.query(q)? else { return .None }
+    if node.arg(index) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Queries `doc` for the first matching node and returns its property `key`.
+pub fn KdlDocument.query_get_prop(doc: KdlDocument, q: str, key: str) -> Option<KdlValue> fails { KdlError } {
+    let .Some(node) = doc.query(q)? else { return .None }
+    if node.prop(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Returns all nodes within `node`'s scope matching compiled `query`.
+pub fn KdlNode.query_all_compiled(node: KdlNode, query: KdlQuery) -> Vec<KdlNode> {
+    let out: Vec<KdlNode> = Vec.new<KdlNode>()
+    // Check if any selector is literally `scope()` matching the scope node itself
+    let empty_path: Vec<u64> = Vec.new<u64>()
+    let matches_self: bool = for s_idx in 0u64..query.selectors.len() {
+        let slen: u64 = query.selectors[s_idx].segments.len()
+        if slen > 0u64 && match_selector_scoped(node, query.selectors[s_idx].segments, slen - 1u64, empty_path.view_of(), 0u64) {
+            break true
+        }
+    } else {
+        false
+    }
+    if matches_self {
+        out.push(node.clone())
+    }
+    if node.children is .Some(cdoc) {
+        let path: Vec<u64> = Vec.new<u64>()
+        walk_scoped_query(node, cdoc, query, mut path, mut out)
+    }
+    out
+}
+
+/// Returns the first node within `node`'s scope matching compiled `query`.
+pub fn KdlNode.query_compiled(node: KdlNode, query: KdlQuery) -> Option<KdlNode> {
+    let all: Vec<KdlNode> = node.query_all_compiled(query)
+    if all.is_empty() { .None } else { .Some(all[0u64].clone()) }
+}
+
+/// Parses `q` and returns all matching nodes within `node`'s scope.
+pub fn KdlNode.query_all(node: KdlNode, q: str) -> Vec<KdlNode> fails { KdlError } {
+    let compiled: KdlQuery = parse_query(q)?
+    node.query_all_compiled(compiled)
+}
+
+/// Parses `q` and returns the first matching node within `node`'s scope.
+pub fn KdlNode.query(node: KdlNode, q: str) -> Option<KdlNode> fails { KdlError } {
+    let compiled: KdlQuery = parse_query(q)?
+    node.query_compiled(compiled)
+}

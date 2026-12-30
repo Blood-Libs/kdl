@@ -1,0 +1,372 @@
+/// KDL v2.0.0 and v1.0.0 serializer, format-preserving roundtrip printer, and autoformatter.
+namespace kdl
+
+/// Configuration options for formatting KDL documents.
+pub struct FormatOptions {
+    pub version: KdlVersion = .V2,
+    pub indent: str = "    ",
+    pub preserve_format: bool = false,
+    pub dedupe_props: bool = false,
+    pub omit_empty_children: bool = false,
+    pub empty_newline: bool = false,
+}
+
+pub fn FormatOptions.v2() -> FormatOptions {
+    FormatOptions {}
+}
+
+pub fn FormatOptions.v1() -> FormatOptions {
+    FormatOptions { version: .V1 }
+}
+
+pub fn FormatOptions.canonical() -> FormatOptions {
+    FormatOptions {
+        version: .V2,
+        indent: "    ",
+        preserve_format: false,
+        dedupe_props: true,
+        omit_empty_children: true,
+        empty_newline: true,
+    }
+}
+
+/// Serializes `doc` to a KDL string, preserving original formatting trivia when present
+/// and falling back to clean KDL v2.0.0 formatting for nodes without format metadata.
+pub fn to_string(doc: KdlDocument) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    if doc.format.is_some() {
+        write_doc_preserving(doc, mut out, 0u64)
+    } else {
+        let opts: FormatOptions = FormatOptions.v2()
+        write_doc_canonical(doc, opts, mut out, 0u64)
+    }
+    out.finish()
+}
+
+/// Method alias for `kdl.to_string(doc)`.
+pub fn KdlDocument.to_string(doc: KdlDocument) -> str {
+    to_string(doc)
+}
+
+/// Formats `doc` into canonical KDL v2.0.0 (stripping comments and normalizing tokens).
+pub fn format(doc: KdlDocument) -> str {
+    format_with(doc, FormatOptions.v2())
+}
+
+/// Formats `doc` into pretty-printed canonical KDL v2.0.0 (alias of `format`).
+pub fn format_pretty(doc: KdlDocument) -> str {
+    format_with(doc, FormatOptions.v2())
+}
+
+/// Formats `doc` into spec-compliance canonical KDL v2.0.0 (deduplicates properties,
+/// omits empty children blocks, normalizes identifiers/strings/numbers, trailing newline).
+pub fn format_canonical(doc: KdlDocument) -> str {
+    format_with(doc, FormatOptions.canonical())
+}
+
+/// Formats `doc` into KDL v1.0.0 syntax (`true`/`false`/`null`, quoted string values).
+pub fn to_v1_string(doc: KdlDocument) -> str {
+    format_with(doc, FormatOptions.v1())
+}
+
+/// Formats `doc` using explicit `FormatOptions`.
+pub fn format_with(doc: KdlDocument, opts: FormatOptions) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    if opts.preserve_format && doc.format.is_some() {
+        write_doc_preserving(doc, mut out, 0u64)
+    } else {
+        write_doc_canonical(doc, opts, mut out, 0u64)
+    }
+    out.finish()
+}
+
+/// Clears preserved trivia and normalizes `doc` in place for clean v2 output.
+pub fn KdlDocument.autoformat(mut doc: KdlDocument) {
+    doc.clear_format_recursive()
+}
+
+/// Clears preserved trivia and comments, deduplicates properties, and strips empty children blocks.
+pub fn KdlDocument.autoformat_canonical(mut doc: KdlDocument) {
+    doc.clear_format_recursive()
+    doc.dedupe_props_recursive()
+    doc.remove_empty_children_recursive()
+}
+
+// ============================================================================
+// Escaping & Scalar Emission
+// ============================================================================
+
+priv fn push_indent(mut out: std.text.Builder, indent: str, level: u64) {
+    for _ in 0u64..level {
+        out.push_str(indent)
+    }
+}
+
+priv fn needs_escape_v2(cp: u32) -> bool {
+    cp == 0x22u32 // '"'
+        || cp == 0x5Cu32 // '\'
+        || cp == 0x08u32 // '\b'
+        || cp == 0x09u32 // '\t'
+        || cp == 0x0Au32 // '\n'
+        || cp == 0x0Bu32 // VT (newline in v2)
+        || cp == 0x0Cu32 // '\f'
+        || cp == 0x0Du32 // '\r'
+        || cp == 0x85u32 // NEL (newline)
+        || cp == 0x2028u32 // LS (newline)
+        || cp == 0x2029u32 // PS (newline)
+        || is_disallowed_scalar_v2(cp)
+}
+
+/// Writes `s` as a double-quoted KDL string with minimal standard escapes and `\u{...}`
+/// for control, newline, and disallowed Unicode characters.
+pub fn write_quoted_string(s: str, mut out: std.text.Builder) {
+    out.push_byte('"')
+    let b: [u8] = s
+    let n: u64 = b.len
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    while i < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, i)
+        let cp: u32 = dec.c
+        if needs_escape_v2(cp) {
+            if i > run {
+                out.push_str_range(s, run, i - run)
+            }
+            if cp == 0x22u32 { out.push_str("\\\"") }
+            else if cp == 0x5Cu32 { out.push_str("\\\\") }
+            else if cp == 0x0Au32 { out.push_str("\\n") }
+            else if cp == 0x0Du32 { out.push_str("\\r") }
+            else if cp == 0x09u32 { out.push_str("\\t") }
+            else if cp == 0x08u32 { out.push_str("\\b") }
+            else if cp == 0x0Cu32 { out.push_str("\\f") }
+            else {
+                out.push_str("\\u{")
+                out.push_hex(cp.to_u64(), 0u64, .Lower)
+                out.push_byte('}')
+            }
+            i += dec.len
+            run = i
+        } else {
+            i += dec.len
+        }
+    }
+    if n > run {
+        out.push_str_range(s, run, n - run)
+    }
+    out.push_byte('"')
+}
+
+/// Writes an identifier in KDL v2 or v1 (bare if legal, otherwise double-quoted).
+pub fn write_ident(s: str, version: KdlVersion, mut out: std.text.Builder) {
+    let bare: bool = match version {
+        .V2 => is_plain_ident_v2(s),
+        .V1 => is_plain_ident_v1(s),
+    }
+    if bare {
+        out.push_str(s)
+    } else {
+        write_quoted_string(s, mut out)
+    }
+}
+
+/// Writes a `KdlValue` in KDL v2 or v1 syntax.
+pub fn write_value(v: KdlValue, version: KdlVersion, mut out: std.text.Builder) {
+    match v {
+        .String { v: s } => {
+            match version {
+                .V2 => write_ident(s, .V2, mut out),
+                .V1 => write_quoted_string(s, mut out),
+            }
+        },
+        .Integer { v: n } => {
+            n.push_decimal(mut out)
+        },
+        .Float { v: f } => {
+            if std.f64.is_nan(f) {
+                match version {
+                    .V2 => out.push_str("#nan"),
+                    .V1 => out.push_str("\"#nan\""),
+                }
+            } else if std.f64.is_infinite(f) {
+                match version {
+                    .V2 => out.push_str(if f < 0.0 { "#-inf" } else { "#inf" }),
+                    .V1 => out.push_str(if f < 0.0 { "\"#-inf\"" } else { "\"#inf\"" }),
+                }
+            } else {
+                let tmp: str = ""
+                std.text.push_f64_shortest(mut tmp, f)
+                out.push_str(tmp)
+            }
+        },
+        .Bool { v: bval } => {
+            match version {
+                .V2 => out.push_str(if bval { "#true" } else { "#false" }),
+                .V1 => out.push_str(if bval { "true" } else { "false" }),
+            }
+        },
+        .Null => {
+            match version {
+                .V2 => out.push_str("#null"),
+                .V1 => out.push_str("null"),
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Canonical Formatter
+// ============================================================================
+
+priv fn write_doc_canonical(doc: KdlDocument, opts: FormatOptions, mut out: std.text.Builder, level: u64) {
+    let n: u64 = doc.nodes.len()
+    if n == 0u64 {
+        if level == 0u64 && opts.empty_newline {
+            out.push_byte('\n')
+        }
+        return
+    }
+    for i in 0u64..n {
+        write_node_canonical(doc.nodes[i], opts, mut out, level)
+    }
+}
+
+priv fn write_node_canonical(node: KdlNode, opts: FormatOptions, mut out: std.text.Builder, level: u64) {
+    push_indent(mut out, opts.indent, level)
+    if node.ty is .Some(tid) {
+        out.push_byte('(')
+        write_ident(tid.value, opts.version, mut out)
+        out.push_byte(')')
+    }
+    write_ident(node.name.value, opts.version, mut out)
+
+    let elen: u64 = node.entries.len()
+    if opts.dedupe_props && elen > 1u64 {
+        let last_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(default_sip_key())
+        for i in 0u64..elen {
+            if node.entries[i].name is .Some(k) {
+                last_idx.insert(k.value.clone(), i)
+            }
+        }
+        for i in 0u64..elen {
+            let skip: bool = if node.entries[i].name is .Some(k) {
+                last_idx.get_cloned_str(k.value) != .Some(i)
+            } else {
+                false
+            }
+            if !skip {
+                write_entry_canonical(node.entries[i], opts.version, mut out)
+            }
+        }
+    } else {
+        for i in 0u64..elen {
+            write_entry_canonical(node.entries[i], opts.version, mut out)
+        }
+    }
+
+    if node.children is .Some(cdoc) {
+        let emit_children: bool = !opts.omit_empty_children || !cdoc.nodes.is_empty()
+        if emit_children {
+            out.push_str(" {\n")
+            write_doc_canonical(cdoc, opts, mut out, level + 1u64)
+            push_indent(mut out, opts.indent, level)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('\n')
+}
+
+priv fn write_entry_canonical(entry: KdlEntry, version: KdlVersion, mut out: std.text.Builder) {
+    out.push_byte(' ')
+    if entry.name is .Some(k) {
+        write_ident(k.value, version, mut out)
+        out.push_byte('=')
+    }
+    if entry.ty is .Some(t) {
+        out.push_byte('(')
+        write_ident(t.value, version, mut out)
+        out.push_byte(')')
+    }
+    write_value(entry.value, version, mut out)
+}
+
+// ============================================================================
+// Format-Preserving Roundtrip Printer
+// ============================================================================
+
+priv fn write_ident_preserving(id: KdlIdentifier, mut out: std.text.Builder) {
+    if id.repr is .Some(r) {
+        out.push_str(r)
+    } else {
+        write_ident(id.value, .V2, mut out)
+    }
+}
+
+priv fn write_doc_preserving(doc: KdlDocument, mut out: std.text.Builder, level: u64) {
+    if doc.format is .Some(df) {
+        out.push_str(df.leading)
+        for i in 0u64..doc.nodes.len() {
+            write_node_preserving(doc.nodes[i], mut out, level)
+        }
+        out.push_str(df.trailing)
+    } else {
+        let opts: FormatOptions = FormatOptions.v2()
+        write_doc_canonical(doc, opts, mut out, level)
+    }
+}
+
+priv fn write_node_preserving(node: KdlNode, mut out: std.text.Builder, level: u64) {
+    let .Some(nf) = node.format else {
+        write_node_canonical(node, FormatOptions.v2(), mut out, level)
+        return
+    }
+    out.push_str(nf.leading)
+    if node.ty is .Some(tid) {
+        out.push_byte('(')
+        out.push_str(nf.before_ty_name)
+        write_ident_preserving(tid, mut out)
+        out.push_str(nf.after_ty_name)
+        out.push_byte(')')
+        out.push_str(nf.after_ty)
+    }
+    write_ident_preserving(node.name, mut out)
+    for i in 0u64..node.entries.len() {
+        write_entry_preserving(node.entries[i], mut out)
+    }
+    if node.children is .Some(cdoc) {
+        out.push_str(nf.before_children)
+        out.push_byte('{')
+        write_doc_preserving(cdoc, mut out, level + 1u64)
+        out.push_byte('}')
+    }
+    out.push_str(nf.before_terminator)
+    out.push_str(nf.terminator)
+    out.push_str(nf.trailing)
+}
+
+priv fn write_entry_preserving(entry: KdlEntry, mut out: std.text.Builder) {
+    let .Some(ef) = entry.format else {
+        write_entry_canonical(entry, .V2, mut out)
+        return
+    }
+    out.push_str(ef.leading)
+    if entry.name is .Some(k) {
+        write_ident_preserving(k, mut out)
+        out.push_str(ef.after_key)
+        out.push_byte('=')
+        out.push_str(ef.after_eq)
+    }
+    if entry.ty is .Some(t) {
+        out.push_byte('(')
+        out.push_str(ef.before_ty_name)
+        write_ident_preserving(t, mut out)
+        out.push_str(ef.after_ty_name)
+        out.push_byte(')')
+        out.push_str(ef.after_ty)
+    }
+    if !ef.value_repr.is_empty() {
+        out.push_str(ef.value_repr)
+    } else {
+        write_value(entry.value, .V2, mut out)
+    }
+    out.push_str(ef.trailing)
+}
