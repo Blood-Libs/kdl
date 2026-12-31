@@ -1,5 +1,7 @@
 # kdl
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/kdl.svg)](https://bloodpkg.org/pkg/blood-libs/kdl/)
+
 Pure Blood (`v0.0.26`) parser, format-preserving AST, roundtrip serializer, autoformatter, and KQL query engine for the **[KDL Document Language](https://kdl.dev)** (v2.0.0 default + v1.0.0 compatibility and auto-detection).
 
 - **100% pure Blood:** `caps: []`, `deps: []`, `0 unsafe`, zero FFI — runs identically on native, BIR VM, and `wasm32-unknown-unknown`.
