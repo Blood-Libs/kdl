@@ -111,7 +111,7 @@ assert doc.query_get_prop("node[env=\"prod\"]", "env")? == .Some(kdl.KdlValue.st
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `kdl-org/kdl-rs` 6.7.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`5023381175975484662`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `kdl-org/kdl-rs` 6.7.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`5023381175975484662`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse 30 realistic KDL v2.0.0 configuration documents (54 KiB: nested blocks, type annotations, nested comments, slashdashes, raw/multiline strings, hex/oct/bin integers), recursively walk every node/entry/value, and verify exact byte-for-byte format-preserving `to_string()` roundtrip.
 
