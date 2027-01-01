@@ -1,0 +1,29 @@
+# kdl (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) KDL v2.0.0 & v1.0.0 format-preserving parser, Int128 AST, serializer, autoformatter, and KQL query engine
+
+- Version: v0.1.0
+- Package name: kdl
+- Install: `blood pkg add github:Blood-Libs/kdl@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/kdl
+- Docs: https://blood-libs.github.io/kdl/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.406 ms vs Rust 10.95 ms (26.99x Rust/Blood)
+- WASM32: Blood 0.893 ms vs Rust 20.03 ms
+- Native ELF: Blood 293.4 KiB vs Rust 592.5 KiB (-50%)
+- Peak RSS: Blood 1972 KiB vs Rust 2448 KiB (-19%)
+
+## Modules (8 source files, 6104 LOC, 41 pub fn)
+- `ast.blood` (781 LOC, 0 pub fn, 9 pub types)
+- `error.blood` (81 LOC, 0 pub fn, 3 pub types)
+- `format.blood` (372 LOC, 9 pub fn, 1 pub types)
+- `int128.blood` (186 LOC, 1 pub fn, 5 pub types)
+- `lexer.blood` (351 LOC, 18 pub fn, 10 pub types)
+- `parser_v1.blood` (850 LOC, 4 pub fn, 0 pub types)
+- `parser_v2.blood` (1485 LOC, 8 pub fn, 0 pub types)
+- `query.blood` (898 LOC, 1 pub fn, 7 pub types)
